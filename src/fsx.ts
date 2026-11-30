@@ -19,11 +19,49 @@ export interface Entry {
 const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
 
 /**
+ * What an own FileSystemProvider (remote servers) offers beyond vscode.FileSystemProvider.
+ * Its methods are called directly instead of through vscode.workspace.fs, which saves the
+ * round trip through the main process and keeps the original error classes (e.g. Cancelled).
+ */
+export interface FsExtension {
+    readonly provider: vscode.FileSystemProvider;
+    /** Listing with sizes and times from one request, instead of a stat call per entry. */
+    readEntries(dir: vscode.Uri): Promise<Entry[]>;
+    /** Sets the modification time (ms) of a file. */
+    setMtime(uri: vscode.Uri, mtime: number): Promise<void>;
+    /** File contents go over the network: large files are confirmed first (see largeFileLimit). */
+    readonly remote: boolean;
+}
+
+const extensions = new Map<string, FsExtension>();
+
+export function registerFsExtension(scheme: string, ext: FsExtension): vscode.Disposable {
+    extensions.set(scheme, ext);
+    return new vscode.Disposable(() => extensions.delete(scheme));
+}
+
+export function fsExtension(uri: vscode.Uri): FsExtension | undefined {
+    return extensions.get(uri.scheme);
+}
+
+/** The file is on a remote server (or another source reached over the network). */
+export function isRemote(uri: vscode.Uri): boolean {
+    return !!fsExtension(uri)?.remote;
+}
+
+/** Files above this size (bytes) are confirmed before they go over the network; 0: never. */
+export function largeFileLimit(): number {
+    const v = vscode.workspace.getConfiguration('twinPane.remote').get<number>('confirmFilesLargerThan', 1024 * 1024);
+    return typeof v === 'number' && v > 0 ? v : 0;
+}
+
+/**
  * Lists a folder. Local folders use Node fs directly (much faster for large folders),
  * everything else goes through vscode.workspace.fs so any FileSystemProvider works.
  */
 export async function readEntries(dir: vscode.Uri): Promise<Entry[]> {
-    const entries = dir.scheme === 'file' ? await readLocal(dir.fsPath) : await readVirtual(dir);
+    const ext = fsExtension(dir);
+    const entries = dir.scheme === 'file' ? await readLocal(dir.fsPath) : ext ? await ext.readEntries(dir) : await readVirtual(dir);
     return entries.sort((a, b) => (a.dir === b.dir ? collator.compare(a.name, b.name) : a.dir ? -1 : 1));
 }
 
@@ -92,7 +130,8 @@ export async function listDir(dir: vscode.Uri): Promise<DirItem[]> {
         const dirents = await fsp.readdir(dir.fsPath, { withFileTypes: true });
         return dirents.map(d => ({ name: d.name, dir: d.isDirectory(), link: d.isSymbolicLink() }));
     }
-    const items = await vscode.workspace.fs.readDirectory(dir);
+    const ext = fsExtension(dir);
+    const items = ext ? await ext.provider.readDirectory(dir) : await vscode.workspace.fs.readDirectory(dir);
     return items.map(([name, type]) => ({
         name,
         dir: (type & vscode.FileType.Directory) !== 0,
@@ -104,20 +143,23 @@ export async function fileSize(uri: vscode.Uri): Promise<number> {
     if (uri.scheme === 'file') {
         return (await fsp.stat(uri.fsPath)).size;
     }
-    return (await vscode.workspace.fs.stat(uri)).size;
+    const ext = fsExtension(uri);
+    return (await (ext ? ext.provider.stat(uri) : vscode.workspace.fs.stat(uri))).size;
 }
 
 export async function readBytes(uri: vscode.Uri): Promise<Buffer> {
     if (uri.scheme === 'file') {
         return fsp.readFile(uri.fsPath);
     }
-    const bytes = await vscode.workspace.fs.readFile(uri);
+    const ext = fsExtension(uri);
+    const bytes = ext ? await ext.provider.readFile(uri) : await vscode.workspace.fs.readFile(uri);
     return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }
 
 export async function tryStat(uri: vscode.Uri): Promise<vscode.FileStat | undefined> {
     try {
-        return await vscode.workspace.fs.stat(uri);
+        const ext = fsExtension(uri);
+        return await (ext ? ext.provider.stat(uri) : vscode.workspace.fs.stat(uri));
     } catch {
         return undefined;
     }

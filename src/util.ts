@@ -7,6 +7,23 @@ export class Cancelled extends Error {
     }
 }
 
+let stateWrites: Promise<void> = Promise.resolve();
+
+/**
+ * Writes to globalState one at a time. VS Code echoes every write back and replaces the
+ * whole local state with it, so a write made while an earlier one is still in flight can
+ * be reverted by the stale echo. `value` is read when the write starts, so it is current.
+ */
+export function queueStateWrite(state: vscode.Memento, key: string, value: () => unknown): Promise<void> {
+    stateWrites = stateWrites.then(() => state.update(key, value())).catch(() => undefined);
+    return stateWrites;
+}
+
+/** Resolves when all queued globalState writes are done. */
+export function pendingStateWrites(): Promise<void> {
+    return stateWrites;
+}
+
 export function errorMessage(e: unknown): string {
     return e instanceof Error ? e.message : String(e);
 }

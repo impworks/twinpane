@@ -949,3 +949,49 @@ body {
     flex: 1 1 auto;
     min-width: 0;
 }
+
+/* Text field with a button next to it, e.g. a key file and "Browse..." */
+.dialog .with-button {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+}
+
+.dialog .with-button input {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+/* List with buttons per item, e.g. the server connections in the settings */
+.dialog .field.list-field {
+    gap: 6px;
+}
+
+.dialog .list-items {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--vscode-widget-border, var(--border));
+    border-radius: 4px;
+    max-height: 240px;
+    overflow-y: auto;
+}
+
+.dialog .list-item {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 8px 10px;
+}
+
+.dialog .list-item + .list-item {
+    border-top: 1px solid var(--vscode-widget-border, var(--border));
+}
+
+.dialog .list-empty {
+    padding: 10px;
+}
+
+.dialog .list-actions {
+    display: flex;
+    gap: 6px;
+}

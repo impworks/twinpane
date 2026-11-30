@@ -5,7 +5,7 @@ import { defineConfig } from '@vscode/test-cli';
 import * as os from 'os';
 import * as path from 'path';
 
-const areas = ['core', 'zip', 'tar', 'cli', 'manager', 'fs', 'panel'];
+const areas = ['core', 'zip', 'tar', 'cli', 'manager', 'fs', 'panel', 'remote'];
 
 export default defineConfig(
     areas.map(label => ({

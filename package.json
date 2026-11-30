@@ -12,7 +12,9 @@
     "Other"
   ],
   "main": "./out/extension.js",
-  "activationEvents": [],
+  "activationEvents": [
+    "onFileSystem:twinpane-remote"
+  ],
   "contributes": {
     "commands": [
       {
@@ -438,6 +440,12 @@
           "default": "",
           "scope": "machine",
           "markdownDescription": "Path of the `rar` executable. Empty: search the folders of `PATH`. Needed to create and change RAR archives. The status is shown in **Twin Pane: Settings** (F9)."
+        },
+        "twinPane.remote.confirmFilesLargerThan": {
+          "type": "number",
+          "default": 1048576,
+          "minimum": 0,
+          "markdownDescription": "Files larger than this many bytes are confirmed before they are copied, moved or opened to or from a remote server. `0`: never ask. Server connections are managed in **Twin Pane: Settings** (F9)."
         }
       }
     },
@@ -448,6 +456,14 @@
           "label": "${path}",
           "separator": "/",
           "workspaceSuffix": "Archive"
+        }
+      },
+      {
+        "scheme": "twinpane-remote",
+        "formatting": {
+          "label": "${path}",
+          "separator": "/",
+          "workspaceSuffix": "Server"
         }
       }
     ]
@@ -461,10 +477,14 @@
   "devDependencies": {
     "@types/mocha": "^10.0.10",
     "@types/node": "^20.19.43",
+    "@types/ssh2": "^1.15.6",
     "@types/vscode": "1.90.0",
     "@vscode/test-cli": "^0.0.11",
     "@vscode/test-electron": "^2.5.2",
     "mocha": "^10.8.2",
     "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "ssh2": "^1.17.0"
   }
 }

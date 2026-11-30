@@ -4,7 +4,7 @@ import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import * as u from './uriUtil';
-import { Entry, isDirStat, readEntries, tryStat } from './fsx';
+import { Entry, isDirStat, isRemote, largeFileLimit, readEntries, tryStat } from './fsx';
 import {
     ConflictAction,
     ConflictAnswer,
@@ -13,6 +13,7 @@ import {
     createDirectoryAny,
     createLinks,
     deleteItems,
+    LargeFileAnswer,
     LINK_TYPE_LABELS,
     LINK_TYPES,
     LinkType,
@@ -37,7 +38,17 @@ import { ArchiveManager, ArchiveWriteSettings, readOnlyMessage } from './archive
 import { ExternalTools, ToolId, TOOLS, ToolStatus } from './tools';
 import { archiveUri, isArchiveUri, parseArchiveUri } from './archive/uri';
 import { IconResolver, IconThemeLocation, locateIconTheme } from './icons';
-import { DATE_PATTERN, formatBytes, formatDate, parseDate, showError } from './util';
+import {
+    Cancelled,
+    DATE_PATTERN,
+    errorMessage,
+    formatBytes,
+    formatDate,
+    parseDate,
+    pendingStateWrites,
+    queueStateWrite,
+    showError,
+} from './util';
 import { attributeProvider, AttrId, ItemProps, PropsChange, TimeId } from './attributes';
 import {
     EditedSlot,
@@ -52,12 +63,16 @@ import {
     toEdited,
     toStored,
 } from './shortcuts';
+import { checkKeyFile, RemoteManager, RemotePrompts } from './remote/manager';
+import { AuthMethod, Connection, CONNECTION_TYPES, ConnectionStore, ConnectionType } from './remote/connections';
+import { remoteId } from './remote/uri';
 
 export interface Services {
     context: vscode.ExtensionContext;
     sources: SourceRegistry;
     archives: ArchiveManager;
     tools: ExternalTools;
+    remote: RemoteManager;
 }
 
 /** Cursor and selection as reported by the webview. */
@@ -111,8 +126,18 @@ type DialogField =
           when?: Condition[];
           /** Replaces the extension when select `id` changes; `map` gives the extension per value. */
           extensionFrom?: { id: string; map: Record<string, string> };
+          /** A button next to the input, e.g. "Browse..."; reported like status field actions. */
+          button?: { id: string; label: string; title?: string };
       }
-    | { kind: 'password'; id: string; label?: string; value?: string; required?: boolean; when?: Condition[] }
+    | {
+          kind: 'password';
+          id: string;
+          label?: string;
+          value?: string;
+          required?: boolean;
+          placeholder?: string;
+          when?: Condition[];
+      }
     | {
           kind: 'select';
           id: string;
@@ -148,7 +173,8 @@ type DialogField =
           active?: string;
       }
     | StatusField
-    | ShortcutsField;
+    | ShortcutsField
+    | ListField;
 
 /**
  * Editor of the folder shortcuts: slot buttons, the folders of the selected slot (add,
@@ -172,6 +198,28 @@ interface ShortcutsUpdate {
 }
 
 /**
+ * Items with buttons, e.g. the server connections. Like StatusField, buttons keep the dialog
+ * open; an item button is reported as "action:itemId", a list button as "action".
+ */
+interface ListField {
+    kind: 'list';
+    id: string;
+    label?: string;
+    /** Shown when there are no items. */
+    empty: string;
+    items: {
+        id: string;
+        label: string;
+        description?: string;
+        /** A status line under the item, e.g. the result of a connection test. */
+        status?: string;
+        state?: 'ok' | 'error' | 'busy';
+    }[];
+    itemActions: { id: string; label: string; title?: string }[];
+    actions: { id: string; label: string; title?: string }[];
+}
+
+/**
  * A status line with action buttons. Clicking a button does not close the dialog: the host
  * gets the action (see `dialog`) and may replace the field with an updated one.
  */
@@ -189,14 +237,21 @@ interface StatusField {
     actions?: { id: string; label: string; title?: string }[];
 }
 
-/** Updates a field of the open dialog: a status field is replaced, a shortcuts field takes a path. */
-type DialogUpdate = StatusField | ShortcutsUpdate;
+/** Updates a field of an open dialog: a status or list field is replaced, a shortcuts field takes a path. */
+type DialogUpdate = StatusField | ListField | ShortcutsUpdate;
 
 /**
- * Runs an action of a field (status field button, "Browse..." of the shortcuts field);
- * `update` changes a field of the open dialog; `value` is sent along by some actions.
+ * Runs an action of a field (status / list field button, "Browse..." of a text or shortcuts
+ * field); `update` changes a field of the open dialog, `setValue` changes the value of an
+ * input; `value` is sent along by some actions.
  */
-type DialogActionHandler = (field: string, action: string, update: (field: DialogUpdate) => void, value?: string) => Promise<void>;
+type DialogActionHandler = (
+    field: string,
+    action: string,
+    update: (field: DialogUpdate) => void,
+    setValue: (field: string, value: string) => void,
+    value?: string,
+) => Promise<void>;
 
 interface DialogSpec {
     title: string;
@@ -346,8 +401,10 @@ const FOCUS_CONTEXT = 'twinPane.focused';
 export class FileManagerPanel {
     static current: FileManagerPanel | undefined;
     static readonly viewType = 'twinPane.view';
-    /** Pending globalState writes of all panels, see saveState(). */
-    static saving: Promise<void> = Promise.resolve();
+    /** Pending globalState writes, see queueStateWrite(). */
+    static get saving(): Promise<void> {
+        return pendingStateWrites();
+    }
 
     private readonly paths: vscode.Uri[];
     private readonly listings: Map<string, Entry>[] = [new Map(), new Map()];
@@ -421,12 +478,16 @@ export class FileManagerPanel {
             vscode.window.onDidChangeActiveColorTheme(() => this.reloadIcons().catch(showError)),
         );
         services.archives.passwordPrompt = this.askPassword;
+        services.remote.prompts = this.remotePrompts;
     }
 
     private dispose(): void {
         FileManagerPanel.current = undefined;
         if (this.services.archives.passwordPrompt === this.askPassword) {
             this.services.archives.passwordPrompt = undefined;
+        }
+        if (this.services.remote.prompts === this.remotePrompts) {
+            this.services.remote.prompts = undefined;
         }
         this.cancelDialogs();
         void vscode.commands.executeCommand('setContext', FOCUS_CONTEXT, false);
@@ -450,14 +511,8 @@ export class FileManagerPanel {
         this.saveState(PATHS_KEY, () => this.paths.map(p => p.toString()));
     }
 
-    /**
-     * Writes to globalState one at a time. VS Code echoes every write back and replaces the
-     * whole local state with it, so a write made while an earlier one is still in flight can
-     * be reverted by the stale echo. `value` is read when the write starts, so it is current.
-     */
     private saveState(key: string, value: () => unknown): void {
-        const state = this.services.context.globalState;
-        FileManagerPanel.saving = FileManagerPanel.saving.then(() => state.update(key, value())).catch(() => undefined);
+        void queueStateWrite(this.services.context.globalState, key, value);
     }
 
     private updateFocusContext(): void {
@@ -540,6 +595,11 @@ export class FileManagerPanel {
                     this.post({ type: 'dialogUpdate', id, field: f });
                 }
             },
+            (f, v) => {
+                if (this.dialogs.has(id)) {
+                    this.post({ type: 'dialogSetValue', id, field: f, value: v });
+                }
+            },
             value,
         );
     }
@@ -582,6 +642,103 @@ export class FileManagerPanel {
             buttons: [{ id: 'ok', label: 'OK', primary: true }, CANCEL],
         });
         return r ? String(r.values.password ?? '') : undefined;
+    };
+
+    /** Text for the large file dialogs: where the limit comes from. */
+    private largeFileNote(limit: number): string {
+        return `Files larger than ${formatBytes(limit)} are confirmed before they are transferred to or from a server. The limit can be changed in the settings (F9, Servers).`;
+    }
+
+    /** Before a large file is downloaded to be opened (Enter, F4); true: go ahead. */
+    private async confirmLargeOpen(uri: vscode.Uri, size: number | undefined): Promise<boolean> {
+        const limit = largeFileLimit();
+        if (!isRemote(uri) || !limit || size === undefined || size <= limit) {
+            return true;
+        }
+        const r = await this.dialog({
+            title: 'Large file',
+            fields: [
+                { kind: 'message', text: u.displayPath(uri), mono: true },
+                { kind: 'info', rows: [['Size', formatBytes(size)]] },
+                { kind: 'message', text: this.largeFileNote(limit), muted: true },
+            ],
+            buttons: [{ id: 'ok', label: 'Download and open', primary: true }, CANCEL],
+        });
+        return !!r;
+    }
+
+    private readonly askLarge = async (file: vscode.Uri, size: number): Promise<LargeFileAnswer | undefined> => {
+        const r = await this.dialog({
+            title: 'Large file',
+            fields: [
+                { kind: 'message', text: u.displayPath(file), mono: true },
+                { kind: 'info', rows: [['Size', formatBytes(size)]] },
+                { kind: 'message', text: this.largeFileNote(largeFileLimit()), muted: true },
+                { kind: 'checkbox', id: 'all', label: 'Apply to all remaining large files' },
+            ],
+            buttons: [{ id: 'transfer', label: 'Transfer', primary: true }, { id: 'skip', label: 'Skip' }, CANCEL],
+        });
+        return r ? { action: r.button === 'skip' ? 'skip' : 'transfer', all: r.values.all === true } : undefined;
+    };
+
+    /** Questions while connecting to a server (see RemoteManager.connect). */
+    private readonly remotePrompts: RemotePrompts = {
+        secret: async (conn, what, wrong) => {
+            const r = await this.dialog({
+                title: `Connect to ${conn.name}`,
+                fields: [
+                    {
+                        kind: 'message',
+                        text: what === 'password' ? `${conn.user}@${conn.host}` : (conn.keyFile ?? ''),
+                        muted: true,
+                        mono: true,
+                    },
+                    ...(wrong ? [{ kind: 'message' as const, text: `Wrong ${what}, please try again.`, error: true }] : []),
+                    { kind: 'password', id: 'secret', label: what === 'password' ? 'Password' : 'Passphrase of the private key' },
+                ],
+                buttons: [{ id: 'ok', label: 'Connect', primary: true }, CANCEL],
+            });
+            return r ? String(r.values.secret ?? '') : undefined;
+        },
+        hostKey: async (conn, key, known) => {
+            const rows: [string, string][] = [
+                ['Server', `${conn.host}:${conn.port}`],
+                ['Key type', key.algorithm],
+                ['Fingerprint', key.fingerprint],
+            ];
+            if (known) {
+                rows.push(['Trusted before', known]);
+            }
+            const r = await this.dialog({
+                title: known ? 'Host key changed' : 'Unknown host key',
+                wide: true,
+                fields: [
+                    known
+                        ? {
+                              kind: 'message',
+                              error: true,
+                              text:
+                                  `The key of ${conn.name} is not the one trusted before. Someone could be intercepting ` +
+                                  'the connection, or the server was reinstalled. Only continue if you know why it changed.',
+                          }
+                        : {
+                              kind: 'message',
+                              text:
+                                  `The authenticity of ${conn.name} cannot be established. Connect only if the ` +
+                                  'fingerprint is the one of your server; it is remembered for later connections.',
+                          },
+                    { kind: 'info', rows },
+                ],
+                // Enter must not accept a changed key
+                buttons: known
+                    ? [
+                          { id: 'trust', label: 'Trust the new key', danger: true },
+                          { id: 'cancel', label: 'Cancel', primary: true },
+                      ]
+                    : [{ id: 'trust', label: 'Trust and connect', primary: true }, CANCEL],
+            });
+            return r?.button === 'trust';
+        },
     };
 
     /** Archive options shared by the "Add files to archive" and "Create archive" dialogs. */
@@ -682,6 +839,10 @@ export class FileManagerPanel {
 
     private async onMessage(m: Inbound): Promise<void> {
         const pane = 'pane' in m && m.pane === 1 ? 1 : 0;
+        if (['activate', 'openExternal', 'up', 'pickSource', 'command', 'ready'].includes(m.type)) {
+            // A user action: a server that failed to connect may be tried again
+            this.services.remote.allowRetry();
+        }
         switch (m.type) {
             case 'ready':
                 // Also sent again if the webview was reloaded
@@ -691,7 +852,10 @@ export class FileManagerPanel {
                 this.post({ type: 'viewState', panes: this.services.context.globalState.get<PaneView[]>(VIEWS_KEY) });
                 await this.loadIcons();
                 for (const i of [0, 1]) {
-                    if (!(await this.navigate(i, this.paths[i], {}, true))) {
+                    // A server is only reconnected if that needs no question (saved password, known host)
+                    const id = remoteId(this.paths[i]);
+                    const restore = !id || (await this.services.remote.canConnectQuietly(id));
+                    if (!restore || !(await this.navigate(i, this.paths[i], {}, true))) {
                         await this.navigate(i, vscode.Uri.file(os.homedir()));
                     }
                 }
@@ -723,7 +887,9 @@ export class FileManagerPanel {
             case 'pickSource': {
                 const item = this.sourceItems[m.index];
                 if (item) {
-                    await this.navigate(pane, item.uri, { clearSelection: true });
+                    // e.g. the home folder of a server, known once connected
+                    const uri = item.resolve ? await item.resolve() : item.uri;
+                    await this.navigate(pane, uri, { clearSelection: true });
                 }
                 break;
             }
@@ -773,7 +939,8 @@ export class FileManagerPanel {
         try {
             entries = await readEntries(uri);
         } catch (e) {
-            if (!silent) {
+            // e.g. the password prompt of a server was cancelled
+            if (!silent && !(e instanceof Cancelled)) {
                 showError(new Error(`Cannot read ${u.displayPath(uri)}: ${e instanceof Error ? e.message : e}`));
             }
             return false;
@@ -848,8 +1015,11 @@ export class FileManagerPanel {
             await this.navigate(pane, uri, { clearSelection: true });
         } else if (uri.scheme === 'file') {
             await vscode.env.openExternal(uri);
-        } else if (isArchiveUri(uri)) {
-            // Extract to a temporary folder, so the system's application can open it
+        } else if (isArchiveUri(uri) || isRemote(uri)) {
+            if (!(await this.confirmLargeOpen(uri, entry.size))) {
+                return;
+            }
+            // Extract / download to a temporary folder, so the system's application can open it
             const data = await readAny(uri, this.services.archives);
             const dir = path.join(os.tmpdir(), 'twin-pane-open', crypto.randomBytes(6).toString('hex'));
             await fsp.mkdir(dir, { recursive: true });
@@ -916,6 +1086,9 @@ export class FileManagerPanel {
         if (isArchiveUri(uri)) {
             // Asks for the password here; the editor would only show an error
             await readAny(uri, this.services.archives);
+        }
+        if (!(await this.confirmLargeOpen(uri, this.listings[pane].get(name)?.size))) {
+            return;
         }
         await vscode.commands.executeCommand('vscode.open', uri, { preview: false });
     }
@@ -1051,7 +1224,15 @@ export class FileManagerPanel {
                             if (intoDir && !exists) {
                                 await createDirectoryAny(target, archives);
                             }
-                            return transfer(kind, sources, target, intoDir, { strategy, ask: this.askConflict, archives }, progress, token);
+                            return transfer(
+                                kind,
+                                sources,
+                                target,
+                                intoDir,
+                                { strategy, ask: this.askConflict, archives, confirmLarge: this.askLarge },
+                                progress,
+                                token,
+                            );
                         },
                         { targets, progress },
                     ),
@@ -1183,7 +1364,16 @@ export class FileManagerPanel {
                 { location: vscode.ProgressLocation.Notification, title: 'Renaming', cancellable: true },
                 (progress, token) =>
                     archives.batch(
-                        () => transfer('move', [src], dest, false, { strategy: 'ask', ask: this.askConflict, archives }, progress, token),
+                        () =>
+                            transfer(
+                                'move',
+                                [src],
+                                dest,
+                                false,
+                                { strategy: 'ask', ask: this.askConflict, archives, confirmLarge: this.askLarge },
+                                progress,
+                                token,
+                            ),
                         { progress },
                     ),
             );
@@ -1506,12 +1696,14 @@ export class FileManagerPanel {
      * state of external programs. View options and folder shortcuts are saved with OK;
      * program changes apply at once. `open` selects the tab (and slot) shown first.
      */
-    async settings(open: { tab?: 'view' | 'integrations' | 'shortcuts'; slot?: number } = {}): Promise<void> {
+    async settings(open: { tab?: 'view' | 'shortcuts' | 'integrations' | 'servers'; slot?: number } = {}): Promise<void> {
         await this.ready;
         const tools = this.services.tools;
         const statuses = await tools.checkAll(true);
         const view = readViewSettings();
         const shortcuts = this.shortcuts;
+        /** Results of "Test" while the dialog is open, by connection id. */
+        const tests = new Map<string, { state: 'ok' | 'error' | 'busy'; text: string }>();
         const r = await this.dialog(
             {
                 title: 'Twin Pane settings',
@@ -1593,12 +1785,36 @@ export class FileManagerPanel {
                                     ...statuses.map(s => this.toolField(s)),
                                 ],
                             },
+                            {
+                                id: 'servers',
+                                label: 'Servers',
+                                fields: [
+                                    {
+                                        kind: 'message',
+                                        muted: true,
+                                        text:
+                                            'Connections to remote servers, shown in the Locations menu (Alt+F1). ' +
+                                            'Changes apply at once and to this computer only. Saved passwords are kept ' +
+                                            'in the keychain of the operating system.',
+                                    },
+                                    this.serverListField(tests),
+                                    {
+                                        kind: 'text',
+                                        id: 'largeFiles',
+                                        label: 'Confirm transfers of files larger than (e.g. 1MB, 500KB; 0: never ask)',
+                                        value: sizeSettingText(largeFileLimit()),
+                                        required: true,
+                                        mono: true,
+                                        pattern: SIZE_PATTERN,
+                                    },
+                                ],
+                            },
                         ],
                     },
                 ],
                 buttons: [{ id: 'ok', label: 'OK', primary: true }, CANCEL],
             },
-            async (field, action, update, value) => {
+            async (field, action, update, _setValue, value) => {
                 if (field === 'shortcuts') {
                     if (action === 'browse') {
                         const picked = await this.pickFolder(value);
@@ -1606,6 +1822,10 @@ export class FileManagerPanel {
                             update({ kind: 'shortcuts', id: field, path: shortcutPath(picked) });
                         }
                     }
+                    return;
+                }
+                if (field === 'servers') {
+                    await this.serverAction(action, tests, update);
                     return;
                 }
                 const id = field as ToolId;
@@ -1662,6 +1882,338 @@ export class FileManagerPanel {
         }
         // The configuration change event sends the new settings to the webview
         await writeViewSettings(changed);
+
+        const limit = parseSize(String(r.values.largeFiles ?? ''));
+        if (limit !== undefined && limit !== largeFileLimit()) {
+            const config = vscode.workspace.getConfiguration('twinPane.remote');
+            const target =
+                config.inspect('confirmFilesLargerThan')?.workspaceValue !== undefined
+                    ? vscode.ConfigurationTarget.Workspace
+                    : vscode.ConfigurationTarget.Global;
+            await config.update('confirmFilesLargerThan', limit, target);
+        }
+    }
+
+    // ---------------------------------------------------------------- servers
+
+    /** The connections in the settings, with the results of "Test". */
+    private serverListField(tests: Map<string, { state: 'ok' | 'error' | 'busy'; text: string }>): ListField {
+        return {
+            kind: 'list',
+            id: 'servers',
+            empty: 'No connections yet.',
+            items: this.services.remote.store.list().map(c => {
+                const port = c.port !== CONNECTION_TYPES[c.type].defaultPort ? `:${c.port}` : '';
+                const test = tests.get(c.id);
+                return {
+                    id: c.id,
+                    label: c.name,
+                    description: `${CONNECTION_TYPES[c.type].label}  ${c.user}@${c.host}${port}`,
+                    status: test?.text,
+                    state: test?.state,
+                };
+            }),
+            itemActions: [
+                { id: 'edit', label: 'Edit...' },
+                { id: 'test', label: 'Test', title: 'Connect to the server and disconnect again' },
+                { id: 'delete', label: 'Delete...' },
+            ],
+            actions: [{ id: 'add', label: 'Add...', title: 'Add a connection' }],
+        };
+    }
+
+    private async serverAction(
+        action: string,
+        tests: Map<string, { state: 'ok' | 'error' | 'busy'; text: string }>,
+        update: (field: ListField) => void,
+    ): Promise<void> {
+        const store = this.services.remote.store;
+        const [verb, id] = action.split(':');
+        const conn = id ? store.get(id) : undefined;
+        if (verb === 'add') {
+            await this.editConnection(undefined);
+        } else if (!conn) {
+            return;
+        } else if (verb === 'edit') {
+            if (await this.editConnection(conn)) {
+                tests.delete(conn.id);
+            }
+        } else if (verb === 'delete') {
+            const r = await this.dialog({
+                title: 'Delete connection',
+                fields: [
+                    { kind: 'message', text: `Delete the connection "${conn.name}"?` },
+                    { kind: 'message', text: `${conn.user}@${conn.host}`, muted: true, mono: true },
+                ],
+                buttons: [{ id: 'ok', label: 'Delete', primary: true, danger: true }, CANCEL],
+            });
+            if (!r) {
+                return;
+            }
+            await store.remove(conn.id);
+            tests.delete(conn.id);
+            // Panes on that server go home
+            for (const pane of [0, 1]) {
+                if (remoteId(this.paths[pane]) === conn.id) {
+                    await this.navigate(pane, vscode.Uri.file(os.homedir()), { clearSelection: true });
+                }
+            }
+        } else if (verb === 'test') {
+            tests.set(conn.id, { state: 'busy', text: 'Connecting...' });
+            update(this.serverListField(tests));
+            try {
+                const home = await this.services.remote.test(conn.id);
+                tests.set(conn.id, { state: 'ok', text: `Connected. Home folder: ${home}` });
+            } catch (e) {
+                if (e instanceof Cancelled) {
+                    tests.delete(conn.id);
+                } else {
+                    tests.set(conn.id, { state: 'error', text: errorMessage(e) });
+                }
+            }
+        }
+        update(this.serverListField(tests));
+        this.relabelPanes();
+    }
+
+    /** Shows the paths again after a connection was renamed (without reading the folders). */
+    private relabelPanes(): void {
+        for (const pane of [0, 1]) {
+            const uri = this.paths[pane];
+            if (remoteId(uri)) {
+                this.post({
+                    type: 'listing',
+                    pane,
+                    path: u.displayDir(uri),
+                    isRoot: !this.parentTarget(uri),
+                    entries: [...this.listings[pane].values()],
+                });
+            }
+        }
+    }
+
+    /**
+     * Dialog to add (`existing` undefined) or change a connection; it is saved on OK.
+     * Returns whether it was saved.
+     */
+    private async editConnection(existing: Connection | undefined): Promise<boolean> {
+        const store = this.services.remote.store;
+        const savedSecret = existing?.savePassword ? await store.hasSecret(existing.id) : false;
+        const keepHint = 'Saved - leave empty to keep it';
+        let values: Record<string, string | boolean> = {
+            name: existing?.name ?? '',
+            type: existing?.type ?? 'ssh',
+            host: existing?.host ?? '',
+            port: String(existing?.port ?? CONNECTION_TYPES.ssh.defaultPort),
+            user: existing?.user ?? '',
+            auth: existing?.auth ?? 'password',
+            keyFile: existing?.keyFile ?? '',
+            savePassword: existing ? existing.auth === 'password' && existing.savePassword : true,
+            savePassphrase: existing ? existing.auth === 'key' && existing.savePassword : false,
+            password: '',
+            passphrase: '',
+        };
+        let error: string | undefined;
+        for (;;) {
+            const str = (k: string) => String(values[k] ?? '');
+            const r = await this.dialog(
+                {
+                    title: existing ? `Edit connection "${existing.name}"` : 'Add connection',
+                    fields: [
+                        ...(error ? [{ kind: 'message' as const, text: error, error: true }] : []),
+                        { kind: 'text', id: 'name', label: 'Name (shown in Alt+F1)', value: str('name'), required: true },
+                        {
+                            kind: 'select',
+                            id: 'type',
+                            label: 'Type',
+                            value: str('type'),
+                            options: (Object.keys(CONNECTION_TYPES) as ConnectionType[]).map(t => ({ value: t, label: CONNECTION_TYPES[t].label })),
+                        },
+                        {
+                            kind: 'group',
+                            label: 'Server',
+                            fields: [
+                                {
+                                    kind: 'text',
+                                    id: 'host',
+                                    label: 'Host name or IP address',
+                                    value: str('host'),
+                                    required: true,
+                                    mono: true,
+                                    placeholder: 'server.example.com',
+                                },
+                                { kind: 'text', id: 'port', label: 'Port', value: str('port'), required: true, mono: true, pattern: '^\\s*\\d{1,5}\\s*$' },
+                            ],
+                        },
+                        {
+                            kind: 'group',
+                            label: 'Authentication',
+                            fields: [
+                                { kind: 'text', id: 'user', label: 'User name', value: str('user'), required: true, mono: true },
+                                {
+                                    kind: 'select',
+                                    id: 'auth',
+                                    label: 'Sign in with',
+                                    value: str('auth'),
+                                    options: [
+                                        { value: 'password', label: 'Password' },
+                                        { value: 'key', label: 'Private key' },
+                                    ],
+                                },
+                                {
+                                    kind: 'checkbox',
+                                    id: 'savePassword',
+                                    label: 'Save the password',
+                                    value: values.savePassword === true,
+                                    title: 'Otherwise it is asked for once per session',
+                                    when: [{ id: 'auth', in: ['password'] }],
+                                },
+                                {
+                                    kind: 'password',
+                                    id: 'password',
+                                    label: 'Password',
+                                    value: str('password'),
+                                    placeholder: savedSecret && existing?.auth === 'password' ? keepHint : undefined,
+                                    when: [
+                                        { id: 'auth', in: ['password'] },
+                                        { id: 'savePassword', in: [true] },
+                                    ],
+                                },
+                                {
+                                    kind: 'text',
+                                    id: 'keyFile',
+                                    label: 'Private key file (OpenSSH, PEM or PuTTY format)',
+                                    value: str('keyFile'),
+                                    required: true,
+                                    mono: true,
+                                    placeholder: '~/.ssh/id_ed25519',
+                                    button: { id: 'browse', label: 'Browse...', title: 'Select the private key file' },
+                                    when: [{ id: 'auth', in: ['key'] }],
+                                },
+                                {
+                                    kind: 'checkbox',
+                                    id: 'savePassphrase',
+                                    label: 'Save the passphrase of the key',
+                                    value: values.savePassphrase === true,
+                                    title: 'Otherwise it is asked for once per session, if the key has one',
+                                    when: [{ id: 'auth', in: ['key'] }],
+                                },
+                                {
+                                    kind: 'password',
+                                    id: 'passphrase',
+                                    label: 'Passphrase',
+                                    value: str('passphrase'),
+                                    placeholder: savedSecret && existing?.auth === 'key' ? keepHint : undefined,
+                                    when: [
+                                        { id: 'auth', in: ['key'] },
+                                        { id: 'savePassphrase', in: [true] },
+                                    ],
+                                },
+                            ],
+                        },
+                    ],
+                    buttons: [{ id: 'ok', label: existing ? 'Save' : 'Add', primary: true }, CANCEL],
+                },
+                async (field, action, _update, setValue) => {
+                    if (field !== 'keyFile' || action !== 'browse') {
+                        return;
+                    }
+                    const picked = await vscode.window.showOpenDialog({
+                        title: 'Select the private key file',
+                        openLabel: 'Select',
+                        canSelectMany: false,
+                        defaultUri: vscode.Uri.file(path.join(os.homedir(), '.ssh')),
+                    });
+                    if (picked?.[0]) {
+                        setValue('keyFile', picked[0].fsPath);
+                    }
+                },
+            );
+            if (!r) {
+                return false;
+            }
+            values = r.values;
+            try {
+                const { conn, secret } = await this.connectionFromValues(values, existing, savedSecret);
+                await store.save(conn, secret);
+                return true;
+            } catch (e) {
+                error = errorMessage(e);
+            }
+        }
+    }
+
+    /** Checks the values of the connection dialog; `secret`: see ConnectionStore.save. */
+    private async connectionFromValues(
+        values: Record<string, string | boolean>,
+        existing: Connection | undefined,
+        savedSecret: boolean,
+    ): Promise<{ conn: Connection; secret: string | null | undefined }> {
+        const str = (k: string) => String(values[k] ?? '').trim();
+        const store = this.services.remote.store;
+        const name = str('name');
+        const problem = store.nameProblem(name, existing?.id);
+        if (problem) {
+            throw new Error(problem);
+        }
+        const type: ConnectionType = str('type') in CONNECTION_TYPES ? (str('type') as ConnectionType) : 'ssh';
+        const host = str('host');
+        if (!host || /\s/.test(host)) {
+            throw new Error('Enter the host name or IP address of the server, without spaces.');
+        }
+        const port = Number(str('port'));
+        if (!Number.isInteger(port) || port < 1 || port > 65535) {
+            throw new Error('The port must be a number from 1 to 65535.');
+        }
+        const user = str('user');
+        if (!user) {
+            throw new Error('Enter the user name.');
+        }
+        const auth: AuthMethod = values.auth === 'key' ? 'key' : 'password';
+        const savePassword = auth === 'password' ? values.savePassword === true : values.savePassphrase === true;
+        // Not trimmed: spaces can be part of a password
+        const typed = String((auth === 'password' ? values.password : values.passphrase) ?? '');
+        const sameAuth = existing?.auth === auth;
+        let keyFile: string | undefined;
+        if (auth === 'key') {
+            keyFile = str('keyFile');
+            if (!keyFile) {
+                throw new Error('Select the private key file.');
+            }
+            const check = await checkKeyFile(keyFile, savePassword && typed ? typed : undefined);
+            if (check === 'wrong') {
+                throw new Error('The passphrase does not open the private key.');
+            }
+        }
+
+        let secret: string | null | undefined;
+        if (!savePassword) {
+            secret = null;
+        } else if (typed) {
+            secret = typed;
+        } else if (savedSecret && sameAuth) {
+            secret = undefined; // keep the saved one
+        } else if (auth === 'password') {
+            throw new Error('Enter the password to save it, or clear "Save the password" to be asked when connecting.');
+        } else {
+            secret = null; // a key without passphrase
+        }
+
+        // A different server has a different key
+        const sameServer = existing && existing.host.toLowerCase() === host.toLowerCase() && existing.port === port;
+        const conn: Connection = {
+            id: existing?.id ?? ConnectionStore.newId(),
+            name,
+            type,
+            host,
+            port,
+            user,
+            auth,
+            keyFile,
+            savePassword: savePassword && secret !== null,
+            hostKey: sameServer ? existing.hostKey : undefined,
+        };
+        return { conn, secret };
     }
 
     /** "Browse..." of the folder shortcuts: a folder, starting at `current` if it is a local one. */
@@ -2023,4 +2575,14 @@ export class FileManagerPanel {
 </body>
 </html>`;
     }
+}
+
+/** A size setting as typed in the settings dialog: "1MB", "512KB" or bytes. */
+function sizeSettingText(bytes: number): string {
+    for (const [unit, size] of [['GB', 1024 ** 3], ['MB', 1024 ** 2], ['KB', 1024]] as const) {
+        if (bytes >= size && bytes % size === 0) {
+            return `${bytes / size}${unit}`;
+        }
+    }
+    return String(bytes);
 }

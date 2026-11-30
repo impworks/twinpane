@@ -939,16 +939,26 @@
      *   required: Set<string>, patterns: Map<string, RegExp>, rules: DialogRule[], box: HTMLElement,
      *   onAction?: (field: string, action: string, value?: string) => void,
      *   updaters: Map<string, (update: any) => void>, values: Map<string, () => string>,
-     *   validators: (() => boolean)[], afterShow?: (() => void)[] }} OpenDialog
+     *   validators: (() => boolean)[], afterShow?: (() => void)[], hostId?: number,
+     *   returnFocus?: Element | null }} OpenDialog
      *
      * `updaters`: per field id, applies a "dialogUpdate" of the host. `values` and `validators`:
      * fields with their own value (e.g. the folder shortcuts editor) and checks run on OK.
      */
 
-    /** @type {OpenDialog | null} */
+    /** The dialog on top, which has the focus and the keys. @type {OpenDialog | null} */
     let dialog = null;
-    /** Host id of the open dialog, for updates of its status fields. */
-    let dialogHostId = 0;
+    /**
+     * Dialogs below the top one, e.g. the settings while a connection is edited. They keep
+     * their contents and get the focus back when the dialog above them closes.
+     * @type {OpenDialog[]}
+     */
+    const dialogStack = [];
+
+    /** An open dialog (top or below) by its host id. @param {number} hostId */
+    function hostDialog(hostId) {
+        return [dialog, ...dialogStack].find(d => d && d.hostId === hostId) ?? null;
+    }
     const modalEl = /** @type {HTMLElement} */ (document.getElementById('modal'));
     let dialogSeq = 0;
 
@@ -973,6 +983,7 @@
             b.type = 'button';
             if (a.title) b.title = a.title;
             b.disabled = f.state === 'busy';
+            b.dataset.action = a.id;
             b.addEventListener('click', () => d.onAction?.(f.id, a.id));
             actions.append(b);
         }
@@ -990,6 +1001,70 @@
     /** Shows the tab that contains `node`, so it can get the focus. @param {Element} node */
     function revealInTabs(node) {
         for (let n = node.parentElement; n; n = n.parentElement) tabActivators.get(n)?.();
+    }
+
+    /**
+     * Renders a status or list field again (an update of the host) and keeps the focus on its
+     * buttons: the same button if it is still there (and enabled), else the first one.
+     * @param {HTMLElement} wrap @param {OpenDialog} d @param {() => void} render
+     */
+    function replaceField(wrap, d, render) {
+        const focused = /** @type {HTMLElement | null} */ (wrap.contains(document.activeElement) ? document.activeElement : null);
+        const action = focused?.dataset.action;
+        render();
+        if (focused) {
+            const buttons = /** @type {HTMLButtonElement[]} */ ([...wrap.querySelectorAll('button:not(:disabled)')]);
+            (buttons.find(b => b.dataset.action === action) ?? buttons[0])?.focus();
+        } else if (d.returnFocus && !d.box.contains(d.returnFocus)) {
+            // The button that opened the dialog above was replaced
+            d.returnFocus = wrap.querySelector('button:not(:disabled)');
+        }
+    }
+
+    /**
+     * Fills a list field (see ListField in src/panel.ts); also used to update it. Item buttons
+     * report "action:itemId", list buttons "action".
+     * @param {HTMLElement} wrap @param {any} f @param {OpenDialog} d
+     */
+    function renderListField(wrap, f, d) {
+        /** @param {any} a @param {string} action @param {boolean} disabled */
+        const button = (a, action, disabled) => {
+            const b = /** @type {HTMLButtonElement} */ (el('button', 'secondary small', a.label));
+            b.type = 'button';
+            if (a.title) b.title = a.title;
+            b.disabled = disabled;
+            b.dataset.action = action;
+            b.addEventListener('click', () => d.onAction?.(f.id, action));
+            return b;
+        };
+        const parts = [];
+        if (f.label) parts.push(el('div', 'label', f.label));
+        const list = el('div', 'list-items');
+        if (!f.items.length) list.append(el('div', 'muted list-empty', f.empty ?? ''));
+        for (const item of f.items) {
+            const row = el('div', 'list-item');
+            const head = el('div', 'status-head');
+            const title = el('div', 'status-title');
+            title.append(el('span', 'label', item.label));
+            if (item.description) title.append(el('span', 'muted small mono', item.description));
+            const actions = el('div', 'status-actions');
+            for (const a of f.itemActions ?? []) actions.append(button(a, `${a.id}:${item.id}`, item.state === 'busy'));
+            head.append(title, actions);
+            row.append(head);
+            if (item.status) {
+                const state = el('div', `status-state ${item.state ?? 'ok'}`);
+                state.append(el('span', 'dot'), el('span', '', item.status));
+                row.append(state);
+            }
+            list.append(row);
+        }
+        parts.push(list);
+        if (f.actions?.length) {
+            const bar = el('div', 'list-actions');
+            for (const a of f.actions) bar.append(button(a, a.id, false));
+            parts.push(bar);
+        }
+        wrap.replaceChildren(...parts);
     }
 
     /** @param {HTMLElement} wrap @param {string} uid @param {string | undefined} text */
@@ -1042,6 +1117,15 @@
                             eye.title = show ? 'Hide password' : 'Show password';
                         });
                         row.append(input, eye);
+                        wrap.append(row);
+                    } else if (f.button) {
+                        // e.g. "Browse..." next to a file path; the host may set the value
+                        const row = el('div', 'with-button');
+                        const b = /** @type {HTMLButtonElement} */ (el('button', 'secondary small', f.button.label));
+                        b.type = 'button';
+                        if (f.button.title) b.title = f.button.title;
+                        b.addEventListener('click', () => d.onAction?.(f.id, f.button.id));
+                        row.append(input, b);
                         wrap.append(row);
                     } else {
                         wrap.append(input);
@@ -1186,17 +1270,21 @@
                     const wrap = el('div', 'field status-field');
                     renderStatusField(wrap, f, d);
                     // A program was selected or checked: the field is replaced
-                    d.updaters.set(f.id, next => {
-                        const focusedAction = wrap.contains(document.activeElement);
-                        renderStatusField(wrap, next, d);
-                        if (focusedAction) /** @type {HTMLElement | null} */ (wrap.querySelector('button:not(:disabled)'))?.focus();
-                    });
+                    d.updaters.set(f.id, next => replaceField(wrap, d, () => renderStatusField(wrap, next, d)));
                     parent.append(wrap);
                     break;
                 }
                 case 'shortcuts':
                     buildShortcuts(f, parent, d, uid);
                     break;
+                case 'list': {
+                    const wrap = el('div', 'field list-field');
+                    renderListField(wrap, f, d);
+                    // A server was added, removed or tested: the field is replaced
+                    d.updaters.set(f.id, next => replaceField(wrap, d, () => renderListField(wrap, next, d)));
+                    parent.append(wrap);
+                    break;
+                }
             }
         }
     }
@@ -1499,9 +1587,14 @@
      * `onAction` gets clicks on field buttons (status fields, "Browse..."), which keep the dialog open.
      * @param {DialogSpec & { wide?: boolean }} spec @param {(r: DialogResult | undefined) => void} onDone
      * @param {(field: string, action: string, value?: string) => void} [onAction]
+     * @param {number} [hostId] Id of a dialog opened by the host.
      */
-    function openDialog(spec, onDone, onAction) {
-        if (dialog) finishDialog(undefined);
+    function openDialog(spec, onDone, onAction, hostId) {
+        if (dialog) {
+            // Opened from a dialog (e.g. "Add..." in the settings): that one waits below
+            dialog.returnFocus = document.activeElement;
+            dialogStack.push(dialog);
+        }
         closePopup();
         const box = el('div', spec.wide ? 'dialog wide' : 'dialog');
         box.setAttribute('role', 'dialog');
@@ -1519,6 +1612,7 @@
             updaters: new Map(),
             values: new Map(),
             validators: [],
+            hostId,
         };
         dialog = d;
         fillDialog(d, spec);
@@ -1531,11 +1625,9 @@
     /**
      * Replaces the contents of the open dialog, e.g. once its data has been loaded. The box
      * stays, so it does not animate again.
-     * @param {DialogSpec} spec
+     * @param {OpenDialog} d @param {DialogSpec} spec
      */
-    function replaceDialog(spec) {
-        const d = dialog;
-        if (!d) return;
+    function replaceDialog(d, spec) {
         Object.assign(d, {
             spec,
             inputs: new Map(),
@@ -1548,7 +1640,7 @@
         });
         d.box.className = spec.wide ? 'dialog wide' : 'dialog';
         fillDialog(d, spec);
-        focusDialog(d);
+        if (d === dialog) focusDialog(d);
     }
 
     /**
@@ -1641,9 +1733,16 @@
             for (const [id, value] of d.values) values[id] = value();
             result = { button, values };
         }
-        dialog = null;
-        modalEl.hidden = true;
-        modalEl.replaceChildren();
+        dialog = dialogStack.pop() ?? null;
+        if (dialog) {
+            modalEl.replaceChildren(dialog.box);
+            const back = /** @type {HTMLElement | null | undefined} */ (dialog.returnFocus);
+            if (back && dialog.box.contains(back)) back.focus();
+            else focusDialog(dialog);
+        } else {
+            modalEl.hidden = true;
+            modalEl.replaceChildren();
+        }
         d.onDone(result);
         syncModal();
     }
@@ -1787,22 +1886,32 @@
                 const id = m.id;
                 openDialog(
                     m.spec,
-                    result => {
-                        if (dialogHostId === id) dialogHostId = 0;
-                        vscode.postMessage({ type: 'dialogResult', id, result });
-                    },
+                    result => vscode.postMessage({ type: 'dialogResult', id, result }),
                     (field, action, value) => vscode.postMessage({ type: 'dialogAction', id, field, action, value }),
+                    id,
                 );
-                dialogHostId = id;
                 break;
             }
-            case 'dialogReplace':
-                if (dialog && dialogHostId === m.id) replaceDialog(m.spec);
+            case 'dialogReplace': {
+                const d = hostDialog(m.id);
+                if (d) replaceDialog(d, m.spec);
                 break;
+            }
             case 'dialogUpdate':
-                // A field of the open dialog changed (e.g. a program or a folder was selected)
-                if (dialog && dialogHostId === m.id) dialog.updaters.get(m.field.id)?.(m.field);
+                // A field of an open dialog changed (e.g. a program or a folder was selected, a server added)
+                hostDialog(m.id)?.updaters.get(m.field.id)?.(m.field);
                 break;
+            case 'dialogSetValue': {
+                // e.g. a file chosen with "Browse..."
+                const d = hostDialog(m.id);
+                const input = d?.inputs.get(m.field);
+                if (d && input) {
+                    input.value = m.value;
+                    input.classList.remove('invalid');
+                    applyRules(d);
+                }
+                break;
+            }
         }
     });
 

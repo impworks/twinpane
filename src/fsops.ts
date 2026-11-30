@@ -1,7 +1,8 @@
 import * as vscode from 'vscode';
 import * as u from './uriUtil';
-import { isDirStat, readBytes, tryStat } from './fsx';
+import { fsExtension, isDirStat, isRemote, largeFileLimit, readBytes, tryStat } from './fsx';
 import { Cancelled } from './util';
+import { sameRemote } from './remote/uri';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
 import type { Stats } from 'fs';
@@ -33,6 +34,17 @@ export interface TransferOptions {
     ask(conflict: ConflictInfo): Promise<ConflictAnswer | undefined>;
     /** Needed when archives are involved; the transfer should run inside archives.batch(). */
     archives?: ArchiveManager;
+    /**
+     * Called before a file above largeFileLimit() goes to or from a remote server; undefined
+     * cancels the whole operation. Without it, large files are transferred without asking.
+     */
+    confirmLarge?(file: vscode.Uri, size: number): Promise<LargeFileAnswer | undefined>;
+}
+
+export interface LargeFileAnswer {
+    action: 'transfer' | 'skip';
+    /** Use the same action for all remaining large files. */
+    all: boolean;
 }
 
 export interface TransferResult {
@@ -80,6 +92,10 @@ async function writeWithTime(uri: vscode.Uri, data: Uint8Array, mtime: number, a
     } else if (uri.scheme === 'file') {
         await fsp.writeFile(uri.fsPath, data);
         await fsp.utimes(uri.fsPath, new Date(), new Date(mtime)).catch(() => undefined);
+    } else if (fsExtension(uri)) {
+        const ext = fsExtension(uri)!;
+        await ext.provider.writeFile(uri, data, { create: true, overwrite: true });
+        await ext.setMtime(uri, mtime).catch(() => undefined);
     } else {
         await vscode.workspace.fs.writeFile(uri, data);
     }
@@ -134,35 +150,52 @@ async function deleteAny(uri: vscode.Uri, recursive: boolean, archives?: Archive
     }
 }
 
+/** State of one copyTree run. */
+interface TreeCopy {
+    archives: ArchiveManager | undefined;
+    token: vscode.CancellationToken;
+    /** Whether a file of this size may be copied; false skips it. */
+    allow(file: vscode.Uri, size: number): Promise<boolean>;
+    /** Sources copied completely, children before their folder. */
+    copied: vscode.Uri[];
+    skipped: number;
+}
+
 /**
- * Copy where an archive is involved. Between archives the archive manager copies itself;
- * between an archive and a folder, the tree is walked and modification times are kept.
+ * Copy where an archive or a remote server is involved. Between archives the archive
+ * manager copies itself; otherwise the tree is walked and modification times are kept.
  */
-async function copyTree(
-    src: vscode.Uri,
-    dest: vscode.Uri,
-    overwrite: boolean,
-    archives: ArchiveManager | undefined,
-    token: vscode.CancellationToken,
-): Promise<void> {
+async function copyTree(src: vscode.Uri, dest: vscode.Uri, overwrite: boolean, t: TreeCopy): Promise<void> {
     if (isArchiveUri(src) && isArchiveUri(dest)) {
-        await needArchives(archives).copy(src, dest, { overwrite });
+        await needArchives(t.archives).copy(src, dest, { overwrite });
+        t.copied.push(src);
+        return;
+    }
+    const st = await vscode.workspace.fs.stat(src);
+    const isDir = isDirStat(st);
+    // Before the target is replaced, so a skipped file leaves it as it is
+    if (!isDir && !(await t.allow(src, st.size))) {
+        t.skipped++;
         return;
     }
     if (overwrite && (await tryStat(dest))) {
-        await deleteAny(dest, true, archives);
+        await deleteAny(dest, true, t.archives);
     }
-    const st = await vscode.workspace.fs.stat(src);
-    if (isDirStat(st)) {
-        await createDirectoryAny(dest, archives);
+    if (isDir) {
+        await createDirectoryAny(dest, t.archives);
+        const before = t.skipped;
         for (const [name] of await vscode.workspace.fs.readDirectory(src)) {
-            if (token.isCancellationRequested) {
+            if (t.token.isCancellationRequested) {
                 throw new Cancelled();
             }
-            await copyTree(vscode.Uri.joinPath(src, name), vscode.Uri.joinPath(dest, name), false, archives, token);
+            await copyTree(vscode.Uri.joinPath(src, name), vscode.Uri.joinPath(dest, name), false, t);
+        }
+        if (t.skipped === before) {
+            t.copied.push(src);
         }
     } else {
-        await writeWithTime(dest, await readAny(src, archives), st.mtime, archives);
+        await writeWithTime(dest, await readAny(src, t.archives), st.mtime, t.archives);
+        t.copied.push(src);
     }
 }
 
@@ -206,11 +239,33 @@ export async function transfer(
         return answer.action;
     };
 
+    const limit = largeFileLimit();
+    let largeAll: LargeFileAnswer['action'] | undefined;
+    const allowLarge = async (file: vscode.Uri, size: number, remote: boolean): Promise<boolean> => {
+        if (!remote || !limit || size <= limit || !options.confirmLarge) {
+            return true;
+        }
+        if (largeAll) {
+            return largeAll === 'transfer';
+        }
+        const answer = await options.confirmLarge(file, size);
+        if (!answer) {
+            throw new Cancelled();
+        }
+        if (answer.all) {
+            largeAll = answer.action;
+        }
+        return answer.action === 'transfer';
+    };
+
     const one = async (src: vscode.Uri, dest: vscode.Uri): Promise<void> => {
         if (token.isCancellationRequested) {
             throw new Cancelled();
         }
-        const viaArchive = isArchiveUri(src) || isArchiveUri(dest);
+        const remote = isRemote(src) || isRemote(dest);
+        // Walked file by file, keeping times (workspace.fs.copy would not, between schemes);
+        // only a move on the same server is a plain rename
+        const viaTree = isArchiveUri(src) || isArchiveUri(dest) || (remote && !(kind === 'move' && sameRemote(src, dest)));
         if (u.isSame(src, dest)) {
             if (kind === 'move' && src.path !== dest.path) {
                 // Case-only rename on a case-insensitive file system
@@ -242,7 +297,7 @@ export async function transfer(
                         }
                     };
                     // Children moved out of / into an archive are deleted after it was written
-                    await (viaArchive && options.archives ? options.archives.afterCommit(removeIfEmpty) : removeIfEmpty());
+                    await (viaTree && options.archives ? options.archives.afterCommit(removeIfEmpty) : removeIfEmpty());
                 }
                 return;
             }
@@ -257,7 +312,7 @@ export async function transfer(
             }
         }
         const overwrite = !!destStat;
-        if (!viaArchive) {
+        if (!viaTree) {
             await (kind === 'copy' ? fs.copy(src, dest, { overwrite }) : fs.rename(src, dest, { overwrite }));
             if (kind === 'copy' && src.scheme === 'file' && dest.scheme === 'file') {
                 await copyTimes(src.fsPath, dest.fsPath);
@@ -265,10 +320,29 @@ export async function transfer(
         } else if (kind === 'move' && sameArchive(src, dest)) {
             await needArchives(options.archives).rename(src, dest, { overwrite });
         } else {
-            await copyTree(src, dest, overwrite, options.archives, token);
+            const tree: TreeCopy = {
+                archives: options.archives,
+                token,
+                allow: (file, size) => allowLarge(file, size, remote),
+                copied: [],
+                skipped: 0,
+            };
+            await copyTree(src, dest, overwrite, tree);
+            result.skipped += tree.skipped;
+            if (!tree.copied.length) {
+                return; // a single file that was skipped
+            }
             if (kind === 'move') {
+                // Skipped files stay, and so do the folders containing them
+                const removeSources = tree.skipped
+                    ? async () => {
+                          for (const uri of tree.copied) {
+                              await deleteAny(uri, false, options.archives);
+                          }
+                      }
+                    : () => deleteAny(src, true, options.archives);
                 // Only after the target archive was written, so a failure cannot lose data
-                await needArchives(options.archives).afterCommit(() => deleteAny(src, true, options.archives));
+                await (options.archives ? options.archives.afterCommit(removeSources) : removeSources());
             }
         }
         result.done++;
