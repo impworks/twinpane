@@ -19,7 +19,7 @@ describe('tools TOOLS.identify', () => {
         assert.strictEqual(sz.name, '7-Zip');
         assert.strictEqual(sz.setting, 'sevenZipPath');
         assert.deepStrictEqual(sz.candidates, ['7z', '7zz', '7za']);
-        assert.strictEqual(rar.name, 'WinRAR');
+        assert.strictEqual(rar.name, 'RAR');
         assert.strictEqual(rar.setting, 'rarPath');
         assert.deepStrictEqual(rar.candidates, ['rar']);
     });
@@ -292,7 +292,7 @@ describe('tools ExternalTools', function () {
             state: 'invalid',
             path: node,
             configured: true,
-            message: 'Not supported: this is not the 7-Zip console program (7z.exe).',
+            message: 'Not supported: this is not the 7z executable.',
         });
     });
 
@@ -305,7 +305,7 @@ describe('tools ExternalTools', function () {
         await setIntegration('sevenZipPath', txt);
         const s = await make().check('sevenZip', true);
         assert.strictEqual(s.state, 'invalid');
-        assert.strictEqual(s.message, 'Not supported: this is not the 7-Zip console program (7z.exe).');
+        assert.strictEqual(s.message, 'Not supported: this is not the 7z executable.');
         // The note holds the start error (see the runTool test for a file that is not a program)
         assert.ok(s.note, 'note with the error');
     });
@@ -364,7 +364,7 @@ describe('tools ExternalTools', function () {
         const s = await make().check('rar', true);
         assert.strictEqual(s.state, 'invalid');
         assert.strictEqual(s.configured, true);
-        assert.strictEqual(s.message, 'Not supported. This is UnRAR, which can only extract. Select rar.exe from the WinRAR folder instead.');
+        assert.strictEqual(s.message, 'Not supported. This is UnRAR, which can only extract. Select the rar executable instead.');
     });
 
     it('a configured RAR is "found"', async function () {
@@ -374,7 +374,7 @@ describe('tools ExternalTools', function () {
         const s = await make().check('rar', true);
         assert.strictEqual(s.state, 'found');
         assert.strictEqual(s.version, '7.01');
-        assert.strictEqual(s.message, 'WinRAR 7.01 found.');
+        assert.strictEqual(s.message, 'RAR 7.01 found.');
     });
 
     it('finds programs in PATH (quoted folders too)', async function () {
@@ -390,7 +390,7 @@ describe('tools ExternalTools', function () {
             path: exe,
             version: '7.01',
             configured: false,
-            message: 'WinRAR 7.01 found in PATH.',
+            message: 'RAR 7.01 found in PATH.',
             note: undefined,
         });
     });

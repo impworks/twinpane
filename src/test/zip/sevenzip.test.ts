@@ -12,6 +12,8 @@ import { makeTempDir, readTree, rejects, writeTree } from '../helpers';
 import { dirItem, entry, fileItem, keepItem, must7z, randomData, run7z, SEVEN_ZIP, textData } from './zipTestUtil';
 
 const T0 = new Date(2022, 6, 14, 9, 30, 20).getTime();
+/** 7-Zip argument for all files of the current folder, with the separator of the platform. */
+const ALL = `.${path.sep}*`;
 
 const TREE: Record<string, string | Buffer> = {
     'a.txt': 'alpha',
@@ -80,7 +82,7 @@ describe('zip: 7-Zip interoperability', function () {
     describe('reading archives written by 7-Zip', () => {
         it('reads the default (Deflate) archive with folders, empty and unicode names', async () => {
             const f = path.join(work, 'd.zip');
-            await must7z(['a', '-tzip', '-mcu=on', f, '.\\*'], src);
+            await must7z(['a', '-tzip', '-mcu=on', f, ALL], src);
             const zip = await ZipArchive.open(f);
             await checkTree(zip);
             assert.strictEqual(entry(zip, 'dir/b.txt').method, 8);
@@ -93,11 +95,14 @@ describe('zip: 7-Zip interoperability', function () {
             assert.strictEqual(zip.items[0].mtime, T0);
         });
 
-        it('decodes code page 437 names (-mcp=437)', async () => {
+        it('decodes code page 437 names (-mcp=437)', async function () {
             const f = path.join(work, 'cp.zip');
             await writeTree(src, { 'Grüße.txt': 'cp437' });
             await must7z(['a', '-tzip', '-mcp=437', f, 'Grüße.txt'], src);
             const zip = await ZipArchive.open(f);
+            if (process.platform !== 'win32' && zip.items[0].flags & 0x800) {
+                this.skip(); // 7-Zip for Linux / macOS ignores -mcp and writes UTF-8 names
+            }
             assert.strictEqual(zip.items[0].path, 'Grüße.txt');
             assert.strictEqual(zip.items[0].flags & 0x800, 0);
             assert.strictEqual((await zip.read(zip.items[0], undefined)).toString(), 'cp437');
@@ -110,7 +115,7 @@ describe('zip: 7-Zip interoperability', function () {
         ] as const) {
             it(`reads ${label} archives`, async () => {
                 const f = path.join(work, 'm.zip');
-                await must7z(['a', '-tzip', '-mcu=on', ...args, f, '.\\*'], src);
+                await must7z(['a', '-tzip', '-mcu=on', ...args, f, ALL], src);
                 const zip = await ZipArchive.open(f);
                 await checkTree(zip);
                 assert.strictEqual(entry(zip, 'dir/b.txt').method, method);
@@ -125,7 +130,7 @@ describe('zip: 7-Zip interoperability', function () {
         ] as const) {
             it(`lists ${m} archives but reports the method as unsupported when reading`, async () => {
                 const f = path.join(work, 'u.zip');
-                await must7z(['a', '-tzip', `-mm=${m}`, f, 'dir\\b.txt'], src);
+                await must7z(['a', '-tzip', `-mm=${m}`, f, path.join('dir', 'b.txt')], src);
                 const zip = await ZipArchive.open(f);
                 const e = entry(zip, 'dir/b.txt');
                 assert.strictEqual(e.method, id);
@@ -136,7 +141,7 @@ describe('zip: 7-Zip interoperability', function () {
 
         it('reads ZipCrypto archives with right, wrong and missing password', async () => {
             const f = path.join(work, 'zc.zip');
-            await must7z(['a', '-tzip', '-mcu=on', '-ppass', f, '.\\*'], src);
+            await must7z(['a', '-tzip', '-mcu=on', '-ppass', f, ALL], src);
             const zip = await ZipArchive.open(f);
             const e = entry(zip, 'dir/b.txt');
             assert.strictEqual(e.encrypted, true);
@@ -151,7 +156,7 @@ describe('zip: 7-Zip interoperability', function () {
         for (const bits of [128, 192, 256]) {
             it(`reads AES-${bits} archives with right, wrong and missing password`, async () => {
                 const f = path.join(work, `aes${bits}.zip`);
-                await must7z(['a', '-tzip', '-mcu=on', '-ppass', `-mem=AES${bits}`, f, '.\\*'], src);
+                await must7z(['a', '-tzip', '-mcu=on', '-ppass', `-mem=AES${bits}`, f, ALL], src);
                 const zip = await ZipArchive.open(f);
                 const e = entry(zip, 'dir/sub/c.bin');
                 assert.strictEqual(e.encrypted, true);
@@ -207,9 +212,9 @@ describe('zip: 7-Zip interoperability', function () {
             const code = await run7zStdin(['a', '-tzip', '-sistream.txt', '-ppw', zc], work, textData(500));
             assert.strictEqual(code, 0);
             const aes = path.join(work, 'aes.zip');
-            await must7z(['a', '-tzip', '-ppw', '-mem=AES256', aes, 'dir\\b.txt'], src);
+            await must7z(['a', '-tzip', '-ppw', '-mem=AES256', aes, path.join('dir', 'b.txt')], src);
             const plain = path.join(work, 'plain.zip');
-            await must7z(['a', '-tzip', plain, 'a.txt', 'dir\\sub\\c.bin'], src);
+            await must7z(['a', '-tzip', plain, 'a.txt', path.join('dir', 'sub', 'c.bin')], src);
 
             // Rewrite each archive, keeping and renaming everything, and adding one entry
             for (const f of [zc, aes, plain]) {
@@ -229,7 +234,12 @@ describe('zip: 7-Zip interoperability', function () {
                 await must7z(['x', '-ppw', `-o${out}`, f]);
                 assert.strictEqual(await fsp.readFile(path.join(out, 'added.txt'), 'utf8'), 'added');
             }
-            assert.ok((await fsp.readFile(path.join(work, 'x-zc', 'kept', 'stream.txt'))).equals(textData(500)));
+            const stream = path.join(work, 'x-zc', 'kept', 'stream.txt');
+            if (process.platform !== 'win32') {
+                // 7-Zip 23 stores stdin entries with Unix mode 0000 (kept as it is), so its extracted file is unreadable
+                await fsp.chmod(stream, 0o644);
+            }
+            assert.ok((await fsp.readFile(stream)).equals(textData(500)));
             assert.ok((await fsp.readFile(path.join(work, 'x-aes', 'kept', 'dir', 'b.txt'))).equals(Buffer.from(TREE['dir/b.txt'] as string)));
         });
     });

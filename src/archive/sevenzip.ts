@@ -1,4 +1,4 @@
-// Archive formats handled by the 7-Zip console program (7z.exe), found by ExternalTools:
+// Archive formats handled by the 7z executable (7-Zip), found by ExternalTools:
 // 7z (read and write), compressed TARs that Node cannot unpack, and many read-only formats.
 
 import * as vscode from 'vscode';

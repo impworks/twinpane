@@ -1,4 +1,4 @@
-// RAR archives. With the RAR console program (rar.exe from WinRAR) they are read and written;
+// RAR archives. With the rar executable they are read and written;
 // with only 7-Zip they are read-only; with neither they cannot be opened.
 
 import * as vscode from 'vscode';
@@ -19,9 +19,9 @@ import {
 const WIN = process.platform === 'win32';
 
 const RAR_HINT =
-    'make sure rar (from WinRAR) is in your PATH environment variable, or select it in the Twin Pane settings (F9), Integrations tab.';
+    'make sure the rar executable is in your PATH environment variable, or select it in the Twin Pane settings (F9), Integrations tab.';
 const OPEN_HINT =
-    'To open RAR archives, make sure rar (from WinRAR) or 7z (7-Zip) is in your PATH environment variable, or select one of them in the Twin Pane settings (F9), Integrations tab.';
+    'To open RAR archives, make sure the rar or 7z executable is in your PATH environment variable, or select one of them in the Twin Pane settings (F9), Integrations tab.';
 
 /** RAR on Windows writes UTF-16 to pipes with -scur; elsewhere output is UTF-8. */
 const CHARSET = WIN ? ['-scur'] : [];
@@ -198,7 +198,7 @@ function rarArchiver(exe: string): CliArchiver {
     };
 }
 
-/** RAR: rar.exe for everything if found, otherwise 7-Zip for reading. */
+/** RAR: the rar executable for everything if found, otherwise 7-Zip for reading. */
 export class RarFormat implements ArchiveFormat {
     readonly id = 'rar';
     readonly label = 'RAR';

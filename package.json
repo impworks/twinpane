@@ -332,13 +332,13 @@
           "type": "string",
           "default": "",
           "scope": "machine",
-          "markdownDescription": "Path of the 7-Zip console program (`7z.exe`, or `7zz` / `7za`). Empty: search the folders of `PATH`. Used for 7Z archives, for reading RAR archives without WinRAR, and for reading TAR.BZ2, TAR.XZ, ISO, CAB and other formats. The status is shown in **Twin Pane: Settings** (F9)."
+          "markdownDescription": "Path of the `7z` executable (or `7zz` / `7za`). Empty: search the folders of `PATH`. Used for 7Z archives, for reading RAR archives without the `rar` executable, and for reading TAR.BZ2, TAR.XZ, ISO, CAB and other formats. The status is shown in **Twin Pane: Settings** (F9)."
         },
         "twinPane.integrations.rarPath": {
           "type": "string",
           "default": "",
           "scope": "machine",
-          "markdownDescription": "Path of the RAR console program (`rar.exe` from the WinRAR folder). Empty: search the folders of `PATH`. Needed to create and change RAR archives. The status is shown in **Twin Pane: Settings** (F9)."
+          "markdownDescription": "Path of the `rar` executable. Empty: search the folders of `PATH`. Needed to create and change RAR archives. The status is shown in **Twin Pane: Settings** (F9)."
         }
       }
     },

@@ -92,6 +92,17 @@ describe('fsops.transfer (local file system)', function () {
             assert.deepStrictEqual(r, { done: 0, skipped: 0 });
             assert.deepStrictEqual(log.increments, []);
         });
+        it('keeps the modification times of a copied folder and its content', async () => {
+            await writeTree(tmp.dir, { 'src/d/sub/x.txt': 'x', 'src/d/y.txt': 'y', 'dst/': '' });
+            const t = new Date(2020, 1, 2, 3, 4, 6);
+            for (const rel of ['src/d/sub/x.txt', 'src/d/y.txt', 'src/d/sub', 'src/d']) {
+                await fsp.utimes(p(rel), t, t);
+            }
+            await run('copy', ['src/d'], 'dst', true, options('ask'));
+            for (const rel of ['dst/d/sub/x.txt', 'dst/d/y.txt', 'dst/d/sub', 'dst/d']) {
+                assert.strictEqual(Math.round((await fsp.stat(p(rel))).mtimeMs / 1000), t.getTime() / 1000, rel);
+            }
+        });
         it('keeps names with spaces, unicode and special characters', async () => {
             const name = 'ä ö ü ß #%&{}[] 日本.txt';
             await writeTree(tmp.dir, { [`src/${name}`]: 'u', 'dst/': '' });

@@ -41,11 +41,18 @@ export function displayDir(uri: vscode.Uri): string {
     return parseArchiveUri(uri) && !s.endsWith('/') ? s + '/' : s;
 }
 
-/** Interprets user input as an absolute path, a URI (scheme://...) or a path relative to `base`. */
+/**
+ * Interprets user input as an absolute path, a URI (scheme://...) or a path relative to `base`.
+ * "\" separates folders like "/" on every platform (as in relative paths), also on Linux and
+ * macOS, where it would otherwise be a valid character in names.
+ */
 export function parseUserPath(input: string, base: vscode.Uri): vscode.Uri {
-    const s = input.trim();
+    let s = input.trim();
     if (/^[a-zA-Z][\w+.-]+:\/\//.test(s)) {
         return vscode.Uri.parse(s);
+    }
+    if (process.platform !== 'win32') {
+        s = s.replace(/\\/g, '/');
     }
     if (path.isAbsolute(s)) {
         return vscode.Uri.file(s);

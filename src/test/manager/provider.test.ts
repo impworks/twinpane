@@ -162,7 +162,12 @@ describe('archive:// served by the activated extension', () => {
         await tmp.cleanup();
     });
 
-    it('registers a writable archive scheme', () => {
+    it('registers a writable archive scheme', async () => {
+        // The registration reaches workspace.fs asynchronously, shortly after activation
+        const deadline = Date.now() + 5000;
+        while (vscode.workspace.fs.isWritableFileSystem('archive') === undefined && Date.now() < deadline) {
+            await new Promise(r => setTimeout(r, 50));
+        }
         assert.strictEqual(vscode.workspace.fs.isWritableFileSystem('archive'), true);
     });
 

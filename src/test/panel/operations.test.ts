@@ -515,14 +515,19 @@ describe('panel: file operations', () => {
             assert.strictEqual(h.listing(1).focus, 'a.txt');
         });
 
-        it('defaults to a junction for folders only', async () => {
+        it('defaults to a junction (Windows) or symbolic link for folders only', async () => {
+            const win = process.platform === 'win32';
             await h.select(0, undefined, ['dir']);
             const [d] = await h.run(() => h.panel.link(), {});
-            assert.strictEqual(field(d.spec, 'type').value, 'junction');
+            assert.strictEqual(field(d.spec, 'type').value, win ? 'junction' : 'symlink');
+            assert.deepStrictEqual(
+                (field(d.spec, 'type') as { options: { value: string }[] }).options.map(o => o.value),
+                win ? ['hardlink', 'junction', 'symlink'] : ['hardlink', 'symlink'],
+            );
             assert.ok(fs.lstatSync(path.join(R, 'dir')).isSymbolicLink());
             assert.strictEqual(read(R, 'dir', 'x.txt'), 'X');
-            // Remove the junction before the cleanup, so the target folder is not touched
-            fs.rmdirSync(path.join(R, 'dir'));
+            // Remove the link before the cleanup, so the target folder is not touched
+            (win ? fs.rmdirSync : fs.unlinkSync)(path.join(R, 'dir'));
             assert.ok(exists(L, 'dir', 'x.txt'));
         });
 

@@ -19,9 +19,9 @@ const SCUR = WIN ? ['-scur'] : [];
 const nat = (p: string) => (WIN ? p.replace(/\//g, '\\') : p);
 
 const RAR_HINT =
-    'make sure rar (from WinRAR) is in your PATH environment variable, or select it in the Twin Pane settings (F9), Integrations tab.';
+    'make sure the rar executable is in your PATH environment variable, or select it in the Twin Pane settings (F9), Integrations tab.';
 const OPEN_HINT =
-    'To open RAR archives, make sure rar (from WinRAR) or 7z (7-Zip) is in your PATH environment variable, or select one of them in the Twin Pane settings (F9), Integrations tab.';
+    'To open RAR archives, make sure the rar or 7z executable is in your PATH environment variable, or select one of them in the Twin Pane settings (F9), Integrations tab.';
 
 const LT_HEAD = '\nRAR 7.01   Copyright (c) 1993-2024 Alexander Roshal   12 May 2024\nTrial version             Type \'rar -?\' for help\n\nArchive: C:\\x.rar\nDetails: RAR 5\n\n';
 

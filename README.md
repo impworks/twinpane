@@ -54,7 +54,7 @@ Planned in upcoming releases:
 | Alt+F1, click on path | Choose source (drives, home, workspace folders) |
 | Alt+F7 | Find files (mask, text, case, location) |
 | Ctrl+R | Refresh |
-| F9 | Settings (status of 7-Zip and WinRAR) |
+| F9 | Settings (status of the 7z and rar executables) |
 
 Moving to another folder clears the selection.
 
@@ -90,10 +90,10 @@ Other formats use external programs, run in the background without a console win
 taken from the settings below, or searched in `PATH`; F9 shows whether they were found:
 
 - 7-Zip (`7z`, `7zz` or `7za`): 7Z archives (read and write, AES-256, encrypted file list),
-  RAR (read-only, if WinRAR is missing), `.tar.bz2` / `.tar.xz` / `.tar.lzma` / `.tar.Z`, and
+  RAR (read-only, if the `rar` executable is missing), `.tar.bz2` / `.tar.xz` / `.tar.lzma` / `.tar.Z`, and
   read-only ISO, CAB, WIM, ARJ, LZH, CPIO, RPM, DEB, DMG, VHD(X), MSI, CHM, XAR, SquashFS and
   single `.gz` / `.bz2` / `.xz` / `.lzma` / `.Z` files.
-- WinRAR (`rar`, the console program in the WinRAR folder): RAR archives, read and write.
+- RAR (the `rar` executable): RAR archives, read and write.
 
 Without the program, opening such an archive shows what to install, and its format is
 greyed out in "Create archive" (the (i) next to the format list says why). Changes are applied
@@ -104,8 +104,8 @@ then replaces the archive, so a failed operation leaves the archive unchanged.
 
 - `twinPane.detailedView.showExtensionColumn` - show extensions in a separate column.
 - `twinPane.detailedView.dateFormat` - `YYYY-MM-DD`, `YYYY-MM-DD HH:mm` (default) or `YYYY-MM-DD HH:mm:ss`.
-- `twinPane.integrations.sevenZipPath`, `twinPane.integrations.rarPath` - the 7-Zip / RAR console
-  program; empty means search `PATH`. Machine-specific, so not synchronized. Easiest to set with
+- `twinPane.integrations.sevenZipPath`, `twinPane.integrations.rarPath` - the `7z` / `rar`
+  executable; empty means search `PATH`. Machine-specific, so not synchronized. Easiest to set with
   "Select..." in the settings dialog (F9), which also shows the found version.
 
 View mode and sort order are remembered per pane. File icons come from the active VS Code

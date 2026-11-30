@@ -18,12 +18,25 @@ concurrency:
 
 jobs:
   test:
-    # The tests cover Windows behavior (attributes, junctions, drive roots) and use
-    # 7-Zip, which is preinstalled on the Windows runner (C:\Program Files\7-Zip).
-    runs-on: windows-latest
+    # Windows covers attributes, junctions and drive roots, Linux the POSIX code paths.
+    # 7-Zip is preinstalled on the Windows runner (C:\Program Files\7-Zip); on Linux the
+    # current 7-Zip package replaces the old p7zip of the image.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install 7-Zip (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get remove -y p7zip-full p7zip || true
+          sudo apt-get update
+          sudo apt-get install -y 7zip
+          7z | head -n 2
 
       - uses: actions/setup-node@v4
         with:
@@ -42,9 +55,14 @@ jobs:
       - name: Type check
         run: npx tsc -p . --noEmit
 
-      # "pretest" compiles to out/ first
+      # "pretest" compiles to out/ first; VS Code needs a display on Linux
       - name: Run tests
+        if: runner.os == 'Windows'
         run: npm test
+
+      - name: Run tests (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a npm test
 
   package:
     needs: test

@@ -70,7 +70,7 @@ describe('panel: settings, attributes and search', () => {
             const rar = field(s, 'rar');
             assert.strictEqual(seven.kind, 'status');
             assert.strictEqual(seven.label, '7-Zip');
-            assert.strictEqual(rar.label, 'WinRAR');
+            assert.strictEqual(rar.label, 'RAR');
             assert.ok(['ok', 'error'].includes(seven.state));
             assert.strictEqual(rar.state, 'error', 'RAR is not installed');
             assert.ok(rar.actions.some((a: any) => a.id === 'browse'));
@@ -182,7 +182,7 @@ describe('panel: settings, attributes and search', () => {
             const d = await h.nextDialog(15000);
             let mark = h.mark();
             await h.send({ type: 'dialogAction', id: d.id, field: 'sevenZip', action: 'browse' });
-            assert.ok(asked?.title?.includes('7-Zip'));
+            assert.strictEqual(asked?.title, 'Select the 7z executable');
             assert.strictEqual(asked?.canSelectMany, false);
             assert.strictEqual(String(integrations().inspect('sevenZipPath')?.globalValue).toLowerCase(), seven!.toLowerCase());
             let last = h.since(mark, 'dialogUpdate').filter(u => u.field.id === 'sevenZip').pop();

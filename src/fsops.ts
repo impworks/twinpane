@@ -3,6 +3,7 @@ import * as u from './uriUtil';
 import { isDirStat, readBytes, tryStat } from './fsx';
 import { Cancelled } from './util';
 import * as fsp from 'fs/promises';
+import * as path from 'path';
 import type { Stats } from 'fs';
 import type { ArchiveManager } from './archive/manager';
 import { isArchiveUri, parseArchiveUri } from './archive/uri';
@@ -82,6 +83,26 @@ async function writeWithTime(uri: vscode.Uri, data: Uint8Array, mtime: number, a
     } else {
         await vscode.workspace.fs.writeFile(uri, data);
     }
+}
+
+/**
+ * workspace.fs.copy keeps the modification times of files on Windows (CopyFileW), but not
+ * on Linux and macOS, and nowhere for folders. So they are copied from the source tree
+ * afterwards; folders after their content, as creating the content changes them. Symbolic
+ * links are neither followed nor changed. Errors are ignored, like in writeWithTime.
+ */
+async function copyTimes(src: string, dest: string): Promise<void> {
+    const st = await fsp.lstat(src).catch(() => undefined);
+    if (!st || st.isSymbolicLink()) {
+        return;
+    }
+    if (st.isDirectory()) {
+        const names = await fsp.readdir(src).catch(() => [] as string[]);
+        for (const name of names) {
+            await copyTimes(path.join(src, name), path.join(dest, name));
+        }
+    }
+    await fsp.utimes(dest, st.atime, st.mtime).catch(() => undefined);
 }
 
 /** Reads a file; for archives this may ask for the password. */
@@ -238,6 +259,9 @@ export async function transfer(
         const overwrite = !!destStat;
         if (!viaArchive) {
             await (kind === 'copy' ? fs.copy(src, dest, { overwrite }) : fs.rename(src, dest, { overwrite }));
+            if (kind === 'copy' && src.scheme === 'file' && dest.scheme === 'file') {
+                await copyTimes(src.fsPath, dest.fsPath);
+            }
         } else if (kind === 'move' && sameArchive(src, dest)) {
             await needArchives(options.archives).rename(src, dest, { overwrite });
         } else {
@@ -291,6 +315,10 @@ export const LINK_TYPE_LABELS: Record<LinkType, string> = {
     symlink: 'Symbolic link',
 };
 
+/** Link types of this platform; directory junctions exist only on Windows. */
+export const LINK_TYPES: readonly LinkType[] =
+    process.platform === 'win32' ? ['hardlink', 'junction', 'symlink'] : ['hardlink', 'symlink'];
+
 function toFileStat(st: Stats): vscode.FileStat {
     let type = st.isDirectory() ? vscode.FileType.Directory : vscode.FileType.File;
     if (st.isSymbolicLink()) {
@@ -306,6 +334,10 @@ export function linkTypeProblem(type: LinkType, isDir: boolean): string | undefi
     }
     if (type === 'junction' && !isDir) {
         return 'Directory junctions can only be created for folders.';
+    }
+    if (!LINK_TYPES.includes(type)) {
+        // Node would silently create a symbolic link instead
+        return `${LINK_TYPE_LABELS[type]}s are not available on this system.`;
     }
     return undefined;
 }
@@ -391,7 +423,7 @@ export async function createLinks(
                 );
             }
             if (code === 'EXDEV') {
-                throw new Error('Hard links can only be created on the same drive as the file.');
+                throw new Error('Hard links can only be created on the same file system (drive) as the file.');
             }
             throw e;
         }

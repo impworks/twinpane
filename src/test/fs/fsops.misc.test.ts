@@ -2,7 +2,7 @@ import * as assert from 'assert';
 import * as vscode from 'vscode';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
-import { ConflictAnswer, ConflictInfo, createLinks, deleteItems, LINK_TYPE_LABELS, LinkType, linkTypeProblem } from '../../fsops';
+import { ConflictAnswer, ConflictInfo, createLinks, deleteItems, LINK_TYPE_LABELS, LINK_TYPES, LinkType, linkTypeProblem } from '../../fsops';
 import { Cancelled } from '../../util';
 import { makeTempDir, readTree, rejects, writeTree } from '../helpers';
 import { progressLog, token } from './fsTestUtil';
@@ -97,10 +97,13 @@ describe('fsops (delete, links)', function () {
         it('hard links only for files, junctions only for folders, symlinks for both', () => {
             assert.strictEqual(linkTypeProblem('hardlink', false), undefined);
             assert.strictEqual(linkTypeProblem('hardlink', true), 'Hard links can only be created for files.');
-            assert.strictEqual(linkTypeProblem('junction', true), undefined);
+            assert.strictEqual(linkTypeProblem('junction', true), win ? undefined : 'Directory junctions are not available on this system.');
             assert.strictEqual(linkTypeProblem('junction', false), 'Directory junctions can only be created for folders.');
             assert.strictEqual(linkTypeProblem('symlink', true), undefined);
             assert.strictEqual(linkTypeProblem('symlink', false), undefined);
+        });
+        it('offers directory junctions only on Windows', () => {
+            assert.deepStrictEqual(LINK_TYPES, win ? ['hardlink', 'junction', 'symlink'] : ['hardlink', 'symlink']);
         });
     });
 

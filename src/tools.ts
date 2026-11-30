@@ -15,7 +15,7 @@ interface ToolDef {
     readonly name: string;
     /** Setting under "twinPane.integrations" with the path chosen by the user. */
     readonly setting: string;
-    /** Program names searched in PATH, in order of preference (without .exe). */
+    /** Program names searched in PATH, in order of preference (without the Windows .exe extension). */
     readonly candidates: string[];
     /** What the program is expected to be, for "not supported" messages. */
     readonly expected: string;
@@ -28,7 +28,7 @@ export const TOOLS: Record<ToolId, ToolDef> = {
         name: '7-Zip',
         setting: 'sevenZipPath',
         candidates: ['7z', '7zz', '7za'],
-        expected: 'the 7-Zip console program (7z.exe)',
+        expected: 'the 7z executable',
         identify(output) {
             // "7-Zip 23.01 (x64)", "7-Zip (a) 23.01", "7-Zip (z) 24.08", p7zip: "7-Zip [64] 16.02"
             const m = /^\s*7-Zip\s+(?:\((\w)\)\s+)?(?:\[\d+\]\s+)?(\d+\.\d+)/m.exec(output);
@@ -45,13 +45,13 @@ export const TOOLS: Record<ToolId, ToolDef> = {
         },
     },
     rar: {
-        name: 'WinRAR',
+        name: 'RAR',
         setting: 'rarPath',
         candidates: ['rar'],
-        expected: 'the RAR console program (rar.exe from the WinRAR folder)',
+        expected: 'the rar executable',
         identify(output) {
             if (/^\s*UNRAR\s+\d/m.test(output)) {
-                return { problem: 'This is UnRAR, which can only extract. Select rar.exe from the WinRAR folder instead.' };
+                return { problem: 'This is UnRAR, which can only extract. Select the rar executable instead.' };
             }
             const m = /^\s*RAR\s+(\d+\.\d+)/m.exec(output);
             return m ? { version: m[1] } : undefined;
@@ -110,8 +110,14 @@ export function runTool(
             child.stdout.pipe(file);
             fileDone = new Promise((ok, fail) => {
                 file.on('finish', ok);
-                file.on('error', fail);
+                file.on('error', e => {
+                    // pipe() stops on errors; keep reading, so the program cannot block on a full pipe
+                    child.stdout.resume();
+                    fail(e);
+                });
             });
+            // Handled in 'close'; this only keeps an early failure from counting as unhandled
+            fileDone.catch(() => undefined);
         } else {
             child.stdout.on('data', (b: Buffer) => out.push(b));
         }

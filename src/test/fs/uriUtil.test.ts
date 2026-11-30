@@ -156,6 +156,13 @@ describe('uriUtil', () => {
             assert.strictEqual(u.scheme, 'file');
             assert.strictEqual(u.path, '/tmp/abc');
         });
+        it('takes "\\" as a folder separator also in absolute paths (Linux, macOS)', function () {
+            if (win) {
+                this.skip();
+            }
+            assert.strictEqual(parseUserPath('/tmp\\a\\b\\', base).path, '/tmp/a/b/');
+            assert.strictEqual(parseUserPath('a\\b', base).path, base.path + '/a/b');
+        });
         it('parses UNC paths with the server as authority', function () {
             if (!win) {
                 this.skip();

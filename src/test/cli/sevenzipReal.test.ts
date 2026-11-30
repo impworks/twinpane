@@ -232,7 +232,8 @@ describe('sevenzip with the real 7-Zip', function () {
         it('a missing file cannot be opened', async () => {
             const err = await rejects(format.open(vscode.Uri.file(path.join(tmp.dir, 'missing.7z')), undefined));
             assert.ok(err.message.startsWith('7-Zip: '), err.message);
-            assert.match(err.message, /cannot find/i);
+            // Windows: "The system cannot find the file specified", Linux: "No such file or directory"
+            assert.match(err.message, /cannot find|no such file/i);
         });
 
         it('opens archives of other formats that 7-Zip knows, e.g. ZIP named .7z', async () => {

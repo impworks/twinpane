@@ -14,6 +14,7 @@ import {
     createLinks,
     deleteItems,
     LINK_TYPE_LABELS,
+    LINK_TYPES,
     LinkType,
     linkTypeProblem,
     readAny,
@@ -1008,7 +1009,8 @@ export class FileManagerPanel {
             throw new Error('Links can only be created on the local file system.');
         }
         const isDir = (n: string) => !!this.listings[src].get(n)?.dir;
-        const defaultType: LinkType = names.some(n => !isDir(n)) ? 'hardlink' : 'junction';
+        const folderType: LinkType = LINK_TYPES.includes('junction') ? 'junction' : 'symlink';
+        const defaultType: LinkType = names.some(n => !isDir(n)) ? 'hardlink' : folderType;
         const r = await this.dialog({
             title: `Create link${names.length > 1 ? 's' : ''} to ${this.describe(names)}`,
             fields: [
@@ -1022,7 +1024,7 @@ export class FileManagerPanel {
                             id: 'type',
                             label: 'Link type',
                             value: defaultType,
-                            options: (['hardlink', 'junction', 'symlink'] as LinkType[]).map(t => ({
+                            options: LINK_TYPES.map(t => ({
                                 value: t,
                                 label: LINK_TYPE_LABELS[t],
                             })),
@@ -1540,14 +1542,14 @@ export class FileManagerPanel {
         const def = TOOLS[s.id];
         const tools = this.services.tools;
         const uses: Record<ToolId, string> = {
-            sevenZip: 'Used for 7Z archives, for reading RAR archives if WinRAR is not available, and for reading TAR.BZ2, TAR.XZ, ISO, CAB, WIM and more.',
+            sevenZip: 'Used for 7Z archives, for reading RAR archives if the rar executable is not available, and for reading TAR.BZ2, TAR.XZ, ISO, CAB, WIM and more.',
             rar: 'Used to create and change RAR archives, and to read them.',
         };
         let note = s.note;
         if (s.id === 'rar' && s.state !== 'found') {
             note = tools.available('sevenZip')
                 ? 'RAR archives are opened with 7-Zip in the meantime, but they cannot be changed or created.'
-                : 'Without WinRAR or 7-Zip, RAR archives cannot be opened.';
+                : 'Without the rar or 7z executable, RAR archives cannot be opened.';
         }
         const actions: NonNullable<StatusField['actions']> = [
             { id: 'browse', label: 'Select...', title: `Select ${def.expected}` },

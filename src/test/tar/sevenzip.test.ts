@@ -28,6 +28,15 @@ describe('tarfile interoperability with 7-Zip', function () {
     this.timeout(60000);
     const sevenZip = findSevenZip();
     let tmp: Awaited<ReturnType<typeof makeTempDir>>;
+    let hasZstd: boolean | undefined;
+    /** 7-Zip reads zstd only in newer versions (not e.g. 23.01, the Ubuntu 24.04 package). */
+    const sevenZipHasZstd = async () => {
+        if (hasZstd === undefined) {
+            const r = await run(sevenZip!, ['i']);
+            hasZstd = /\bzstd\b/i.test(r.stdout);
+        }
+        return hasZstd;
+    };
 
     before(function () {
         if (!sevenZip) {
@@ -115,7 +124,7 @@ describe('tarfile interoperability with 7-Zip', function () {
 
     for (const c of ['none', 'gzip', 'zstd'] as TarCompression[]) {
         it(`7-Zip tests, lists and extracts what writeTar wrote (${c})`, async function () {
-            if (!isCompressionAvailable(c)) {
+            if (!isCompressionAvailable(c) || (c === 'zstd' && !(await sevenZipHasZstd()))) {
                 this.skip();
             }
             const ext = { none: '.tar', gzip: '.tar.gz', zstd: '.tar.zst' }[c];
