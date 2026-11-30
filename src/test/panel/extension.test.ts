@@ -91,8 +91,9 @@ describe('extension', () => {
         it('the webview buttons only use existing commands', () => {
             const ext = vscode.extensions.getExtension('local.twin-pane-commander')!;
             const contributed = new Set(ext.packageJSON.contributes.commands.map((c: any) => c.command));
-            const src = fs.readFileSync(path.join(ext.extensionPath, 'out', 'panel.js'), 'utf8');
-            const cmds = [...src.matchAll(/key\('[^']+', '[^']+', '(\w+)'\)/g)].map(m => m[1]);
+            // the F1..F10 labels and commands per modifier layer live in keyLayers of main.js
+            const src = fs.readFileSync(path.join(ext.extensionPath, 'media', 'main.js'), 'utf8');
+            const cmds = [...src.matchAll(/F\d+: \['[^']+', '(\w+)'\]/g)].map(m => m[1]);
             assert.ok(cmds.length >= 10, 'buttons found');
             // "sources" is sent as a command id; the webview path header also uses it
             for (const c of [...cmds, 'sources']) {
