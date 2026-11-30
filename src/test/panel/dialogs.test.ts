@@ -58,7 +58,7 @@ describe('panel: settings, attributes and search', () => {
             assert.strictEqual(tabs.kind, 'tabs');
             assert.deepStrictEqual(
                 tabs.tabs.map((t: any) => t.id),
-                ['view', 'integrations'],
+                ['view', 'shortcuts', 'integrations'],
             );
             assert.strictEqual(field(s, 'dateFormat').value, 'YYYY-MM-DD HH:mm');
             assert.strictEqual(field(s, 'showExt').value, 'name');

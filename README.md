@@ -41,7 +41,9 @@ Planned in upcoming releases:
 | Ctrl+Up, Ctrl+PageUp | Go up (out of an archive at its root); at the root of a drive, choose a source |
 | Ctrl+PageDown | Enter folder or archive |
 | Shift+F1 | Create an archive from the selected items |
-| Ctrl+1 / Ctrl+2 | Brief / detailed view |
+| Left Ctrl+1 / Left Ctrl+2 | Brief / detailed view |
+| Right Ctrl+1...9, 0 | Open a folder shortcut (a menu if it has several folders) |
+| Left Ctrl+Shift+1...9, 0 | Add the current folder to a folder shortcut |
 | Click on a column header | Sort by it, click again to reverse |
 | F4 | Open file in an editor tab |
 | Shift+F4 | Create a file and open it in an editor tab |
@@ -54,9 +56,20 @@ Planned in upcoming releases:
 | Alt+F1, click on path | Choose source (drives, home, workspace folders) |
 | Alt+F7 | Find files (mask, text, case, location) |
 | Ctrl+R | Refresh |
-| F9 | Settings (status of the 7z and rar executables) |
+| F9 | Settings (view options, status of the 7z and rar executables, folder shortcuts) |
 
 Moving to another folder clears the selection.
+
+## Folder shortcuts
+
+There are ten folder shortcuts, on the keys 1...9 and 0. Each one holds any number of folders,
+optionally with a name. Left Ctrl+Shift+N adds the current folder to shortcut N. Right Ctrl+N
+opens its folder in the active pane; if it has several, a menu in the middle of the window lists
+them (by name, or by path if they have none), with "Edit list..." at the end. The list of each
+shortcut is edited in the settings (F9, tab "Folder Shortcuts"): add, remove, change, reorder.
+
+Left and right Ctrl are told apart by the file manager itself, so the view keys (Ctrl+1 / Ctrl+2)
+only work with the left Ctrl key.
 
 ## Development
 

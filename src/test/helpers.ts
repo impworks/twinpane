@@ -74,11 +74,17 @@ function findProgram(names: string[], extraDirs: string[]): string | undefined {
     return undefined;
 }
 
+/** Id of the extension under test ("publisher.name"), from its package.json (out/test -> root). */
+export const EXTENSION_ID = (() => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'package.json'), 'utf8'));
+    return `${pkg.publisher}.${pkg.name}`;
+})();
+
 /** The extension under test, activated; its exports are the public TwinPaneApi. */
 export async function activateExtension(): Promise<vscode.Extension<unknown>> {
-    const ext = vscode.extensions.getExtension('local.twin-pane-commander');
+    const ext = vscode.extensions.getExtension(EXTENSION_ID);
     if (!ext) {
-        throw new Error('Extension local.twin-pane-commander not found');
+        throw new Error(`Extension ${EXTENSION_ID} not found`);
     }
     await ext.activate();
     return ext;

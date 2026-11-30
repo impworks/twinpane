@@ -375,6 +375,21 @@ body {
     opacity: 0.85;
 }
 
+#popup .separator {
+    margin: 4px 0;
+    border-top: 1px solid var(--vscode-widget-border, var(--border));
+}
+
+/* Menu of a folder shortcut: centered in the window, room for long paths */
+#popup.centered {
+    max-width: calc(100vw - 32px);
+}
+
+#popup.centered .item .label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
 /* ----------------------------------------------------------------- dialogs */
 
 #modal {
@@ -838,4 +853,99 @@ body {
 
 .dialog .status-detail {
     word-break: break-all;
+}
+
+/* Folder shortcuts editor */
+.dialog .shortcuts {
+    gap: 8px;
+}
+
+.dialog .shortcuts .slots {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.dialog .shortcuts .slots .label {
+    margin-right: 6px;
+}
+
+.dialog button.slot {
+    min-width: 2.4em;
+    padding: 2px 0;
+    color: var(--muted);
+    background: transparent;
+    border: 1px solid var(--vscode-widget-border, var(--border));
+}
+
+.dialog button.slot.used {
+    color: var(--vscode-foreground);
+    font-weight: 600;
+}
+
+.dialog button.slot.active {
+    color: var(--vscode-button-foreground);
+    background: var(--vscode-button-background);
+    border-color: var(--vscode-button-background);
+}
+
+.dialog .shortcut-list {
+    height: calc(var(--row-h) * 7);
+    overflow-y: auto;
+    padding: 2px 0;
+    border: 1px solid var(--vscode-input-border, var(--vscode-widget-border, var(--border)));
+    border-radius: 2px;
+    background: var(--vscode-input-background);
+}
+
+.dialog .shortcut-list:focus {
+    outline: 1px solid var(--vscode-focusBorder);
+    outline-offset: -1px;
+}
+
+.dialog .shortcut-list .shortcut {
+    display: grid;
+    grid-template-columns: minmax(8ch, 22ch) 1fr;
+    column-gap: 2ch;
+    padding: 1px 8px;
+    line-height: var(--row-h);
+    white-space: nowrap;
+    cursor: default;
+}
+
+.dialog .shortcut-list .shortcut span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.dialog .shortcut-list .shortcut.current {
+    background: var(--vscode-list-inactiveSelectionBackground, var(--cursor-bg));
+}
+
+.dialog .shortcut-list:focus .shortcut.current {
+    background: var(--cursor-bg);
+    color: var(--cursor-fg);
+}
+
+.dialog .shortcut-list:focus .shortcut.current .muted {
+    color: inherit;
+    opacity: 0.85;
+}
+
+.dialog .shortcut-list .empty {
+    padding: 4px 8px;
+}
+
+.dialog .shortcut-actions {
+    display: flex;
+    gap: 6px;
+}
+
+.dialog .shortcuts .field.inline .label {
+    min-width: 5ch;
+}
+
+.dialog .shortcuts .field.inline input {
+    flex: 1 1 auto;
+    min-width: 0;
 }
