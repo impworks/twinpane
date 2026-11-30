@@ -533,7 +533,10 @@ describe('sevenzip with a fake 7z', function () {
             const file = vscode.Uri.file(path.join(tmp.dir, 'x.tar.bz2')).fsPath;
             const err = await rejects(tbz.open(vscode.Uri.file(file)));
             assert.strictEqual(err.message, '7-Zip: broken');
-            const calls = await fake.calls();
+            // Version checks (no arguments) started by the constructor and the settings change
+            // can still finish after the log was cleared; only the real command counts
+            const calls = (await fake.calls()).filter(c => c.args.length > 0);
+            assert.strictEqual(calls.length, 1);
             assert.deepStrictEqual(calls[0].args, ['e', '-so', ...CHARSET, `-p${NO_PASSWORD}`, '-y', '--', file]);
         });
     });
