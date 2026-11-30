@@ -39,6 +39,19 @@ import { archiveUri, isArchiveUri, parseArchiveUri } from './archive/uri';
 import { IconResolver, IconThemeLocation, locateIconTheme } from './icons';
 import { DATE_PATTERN, formatBytes, formatDate, parseDate, showError } from './util';
 import { attributeProvider, AttrId, ItemProps, PropsChange, TimeId } from './attributes';
+import {
+    EditedSlot,
+    FolderShortcut,
+    fromEdited,
+    fromStored,
+    isSlot,
+    sameSlots,
+    shortcutLabel,
+    shortcutPath,
+    ShortcutSlots,
+    toEdited,
+    toStored,
+} from './shortcuts';
 
 export interface Services {
     context: vscode.ExtensionContext;
@@ -128,8 +141,35 @@ type DialogField =
     | { kind: 'message'; text: string; muted?: boolean; mono?: boolean; error?: boolean }
     | { kind: 'info'; rows: [string, string][] }
     | { kind: 'group'; label: string; fields: DialogField[]; columns?: number }
-    | { kind: 'tabs'; tabs: { id: string; label: string; fields: DialogField[] }[] }
-    | StatusField;
+    | {
+          kind: 'tabs';
+          tabs: { id: string; label: string; fields: DialogField[] }[];
+          /** Id of the tab shown first; default: the first one. */
+          active?: string;
+      }
+    | StatusField
+    | ShortcutsField;
+
+/**
+ * Editor of the folder shortcuts: slot buttons, the folders of the selected slot (add,
+ * remove, reorder) and inputs for path and name of the selected folder. Its value is the
+ * JSON of EditedSlot[]. The "browse" action carries the current path as its value; the host
+ * answers with a ShortcutsUpdate.
+ */
+interface ShortcutsField {
+    kind: 'shortcuts';
+    id: string;
+    slots: EditedSlot[];
+    /** Slot selected first. */
+    slot: number;
+}
+
+/** Sets the path of the selected folder of a shortcuts field. */
+interface ShortcutsUpdate {
+    kind: 'shortcuts';
+    id: string;
+    path: string;
+}
 
 /**
  * A status line with action buttons. Clicking a button does not close the dialog: the host
@@ -149,8 +189,14 @@ interface StatusField {
     actions?: { id: string; label: string; title?: string }[];
 }
 
-/** Runs a status field action; `update` replaces a status field of the open dialog. */
-type DialogActionHandler = (field: string, action: string, update: (field: StatusField) => void) => Promise<void>;
+/** Updates a field of the open dialog: a status field is replaced, a shortcuts field takes a path. */
+type DialogUpdate = StatusField | ShortcutsUpdate;
+
+/**
+ * Runs an action of a field (status field button, "Browse..." of the shortcuts field);
+ * `update` changes a field of the open dialog; `value` is sent along by some actions.
+ */
+type DialogActionHandler = (field: string, action: string, update: (field: DialogUpdate) => void, value?: string) => Promise<void>;
 
 interface DialogSpec {
     title: string;
@@ -272,7 +318,15 @@ type Inbound =
     | { type: 'pickSource'; pane: number; index: number }
     | { type: 'command'; id: string }
     | { type: 'dialogResult'; id: number; result?: DialogResult }
-    | { type: 'dialogAction'; id: number; field: string; action: string };
+    | { type: 'dialogAction'; id: number; field: string; action: string; value?: string }
+    /** Right Ctrl+N */
+    | { type: 'openShortcut'; slot: number }
+    /** Left Ctrl+Shift+N */
+    | { type: 'addShortcut'; slot: number }
+    /** A folder chosen in the menu of a folder shortcut (see showShortcuts). */
+    | { type: 'pickShortcut'; pane: number; slot: number; index: number }
+    /** "Edit list..." in the menu of a folder shortcut. */
+    | { type: 'editShortcuts'; slot: number };
 
 interface NavOptions {
     /** Name to put the cursor on. */
@@ -282,6 +336,7 @@ interface NavOptions {
 
 const PATHS_KEY = 'twinPane.paths';
 const VIEWS_KEY = 'twinPane.views';
+const SHORTCUTS_KEY = 'twinPane.folderShortcuts';
 const FOCUS_CONTEXT = 'twinPane.focused';
 
 /**
@@ -298,6 +353,10 @@ export class FileManagerPanel {
     private readonly listings: Map<string, Entry>[] = [new Map(), new Map()];
     private ui: UiState = { active: 0, panes: [{ selected: [] }, { selected: [] }] };
     private sourceItems: SourceItem[] = [];
+    /** Folder shortcuts; kept here because globalState writes are queued (see saveState). */
+    private shortcuts: ShortcutSlots;
+    /** The folders of the shortcut menu shown last, see pickShortcut. */
+    private shortcutMenu: { slot: number; items: FolderShortcut[] } | undefined;
     private focused = false;
     private lastSearch: { mask: string; text: string; caseSensitive: boolean; location: SearchLocation } = {
         mask: '*.*',
@@ -344,6 +403,7 @@ export class FileManagerPanel {
         this.resourceRoots = roots;
         this.ready = new Promise(resolve => (this.markReady = resolve));
         this.paths = this.initialPaths();
+        this.shortcuts = fromStored(services.context.globalState.get(SHORTCUTS_KEY));
         panel.webview.html = this.html();
         this.disposables.push(
             panel.webview.onDidReceiveMessage((m: Inbound) => this.onMessage(m).catch(showError)),
@@ -470,13 +530,18 @@ export class FileManagerPanel {
         pending.forEach(resolve => resolve(undefined));
     }
 
-    private async dialogAction(id: number, field: string, action: string): Promise<void> {
+    private async dialogAction(id: number, field: string, action: string, value?: string): Promise<void> {
         const handler = this.dialogActions.get(id);
-        await handler?.(field, action, f => {
-            if (this.dialogs.has(id)) {
-                this.post({ type: 'dialogUpdate', id, field: f });
-            }
-        });
+        await handler?.(
+            field,
+            action,
+            f => {
+                if (this.dialogs.has(id)) {
+                    this.post({ type: 'dialogUpdate', id, field: f });
+                }
+            },
+            value,
+        );
     }
 
     private readonly askConflict = async (c: ConflictInfo): Promise<ConflictAnswer | undefined> => {
@@ -675,7 +740,30 @@ export class FileManagerPanel {
                 break;
             }
             case 'dialogAction':
-                await this.dialogAction(m.id, m.field, m.action);
+                await this.dialogAction(m.id, m.field, m.action, typeof m.value === 'string' ? m.value : undefined);
+                break;
+            case 'openShortcut':
+                if (!this.modal) {
+                    await this.openShortcut(m.slot);
+                }
+                break;
+            case 'addShortcut':
+                if (!this.modal) {
+                    this.addShortcut(m.slot);
+                }
+                break;
+            case 'pickShortcut': {
+                const menu = this.shortcutMenu;
+                const item = menu?.slot === m.slot ? menu.items[m.index] : undefined;
+                if (item) {
+                    await this.navigate(pane, item.uri, { clearSelection: true });
+                }
+                break;
+            }
+            case 'editShortcuts':
+                if (!this.modal) {
+                    await this.settings({ tab: 'shortcuts', slot: m.slot });
+                }
                 break;
         }
     }
@@ -1415,13 +1503,15 @@ export class FileManagerPanel {
 
     /**
      * F9: view options and settings that VS Code's settings editor cannot show, such as the
-     * state of external programs. View options are saved with OK; program changes apply at once.
+     * state of external programs. View options and folder shortcuts are saved with OK;
+     * program changes apply at once. `open` selects the tab (and slot) shown first.
      */
-    async settings(): Promise<void> {
+    async settings(open: { tab?: 'view' | 'integrations' | 'shortcuts'; slot?: number } = {}): Promise<void> {
         await this.ready;
         const tools = this.services.tools;
         const statuses = await tools.checkAll(true);
         const view = readViewSettings();
+        const shortcuts = this.shortcuts;
         const r = await this.dialog(
             {
                 title: 'Twin Pane settings',
@@ -1429,6 +1519,7 @@ export class FileManagerPanel {
                 fields: [
                     {
                         kind: 'tabs',
+                        active: open.tab,
                         tabs: [
                             {
                                 id: 'view',
@@ -1469,6 +1560,25 @@ export class FileManagerPanel {
                                 ],
                             },
                             {
+                                id: 'shortcuts',
+                                label: 'Folder Shortcuts',
+                                fields: [
+                                    {
+                                        kind: 'message',
+                                        muted: true,
+                                        text:
+                                            'Right Ctrl+1...9, 0 opens the folder of the shortcut, or a menu if it has several. ' +
+                                            'Left Ctrl+Shift+1...9, 0 adds the current folder to it.',
+                                    },
+                                    {
+                                        kind: 'shortcuts',
+                                        id: 'shortcuts',
+                                        slots: toEdited(shortcuts),
+                                        slot: isSlot(open.slot) ? open.slot : 1,
+                                    },
+                                ],
+                            },
+                            {
                                 id: 'integrations',
                                 label: 'Integrations',
                                 fields: [
@@ -1488,7 +1598,16 @@ export class FileManagerPanel {
                 ],
                 buttons: [{ id: 'ok', label: 'OK', primary: true }, CANCEL],
             },
-            async (field, action, update) => {
+            async (field, action, update, value) => {
+                if (field === 'shortcuts') {
+                    if (action === 'browse') {
+                        const picked = await this.pickFolder(value);
+                        if (picked) {
+                            update({ kind: 'shortcuts', id: field, path: shortcutPath(picked) });
+                        }
+                    }
+                    return;
+                }
                 const id = field as ToolId;
                 if (!(id in TOOLS)) {
                     return;
@@ -1533,8 +1652,96 @@ export class FileManagerPanel {
         const changed = Object.fromEntries(
             (Object.keys(chosen) as (keyof ViewSettings)[]).filter(k => chosen[k] !== view[k]).map(k => [k, chosen[k]]),
         );
+        // The edited list replaces all shortcuts; none can be added while the dialog is open
+        // (the keys are ignored then)
+        if (typeof r.values.shortcuts === 'string') {
+            const edited = fromEdited(r.values.shortcuts, this.paths[this.active], shortcuts);
+            if (!sameSlots(edited, this.shortcuts)) {
+                this.setShortcuts(edited);
+            }
+        }
         // The configuration change event sends the new settings to the webview
         await writeViewSettings(changed);
+    }
+
+    /** "Browse..." of the folder shortcuts: a folder, starting at `current` if it is a local one. */
+    private async pickFolder(current: string | undefined): Promise<vscode.Uri | undefined> {
+        let defaultUri: vscode.Uri | undefined;
+        if (current?.trim()) {
+            try {
+                const uri = u.parseUserPath(current, this.paths[this.active]);
+                defaultUri = uri.scheme === 'file' ? uri : undefined;
+            } catch {
+                // not a path: start at the default folder
+            }
+        }
+        const here = this.paths[this.active];
+        const picked = await vscode.window.showOpenDialog({
+            title: 'Select folder',
+            openLabel: 'Select',
+            canSelectFiles: false,
+            canSelectFolders: true,
+            canSelectMany: false,
+            defaultUri: defaultUri ?? (here.scheme === 'file' ? here : undefined),
+        });
+        return picked?.[0];
+    }
+
+    // ------------------------------------------------------ folder shortcuts
+
+    /** The folders of a slot (0..9). */
+    folderShortcuts(slot: number): FolderShortcut[] {
+        return isSlot(slot) ? this.shortcuts[slot].slice() : [];
+    }
+
+    private setShortcuts(slots: ShortcutSlots): void {
+        this.shortcuts = slots;
+        this.saveState(SHORTCUTS_KEY, () => toStored(this.shortcuts));
+    }
+
+    /**
+     * Right Ctrl+N: an empty slot does nothing, a single folder is opened in the active pane,
+     * several are offered in a menu (with "Edit list..." at the end).
+     */
+    async openShortcut(slot: number): Promise<void> {
+        const items = this.folderShortcuts(slot);
+        if (!items.length) {
+            return;
+        }
+        const pane = this.active;
+        if (items.length === 1) {
+            await this.navigate(pane, items[0].uri, { clearSelection: true });
+            return;
+        }
+        this.shortcutMenu = { slot, items };
+        this.post({
+            type: 'showShortcuts',
+            pane,
+            slot,
+            items: items.map(s => ({ label: shortcutLabel(s), title: shortcutPath(s.uri) })),
+        });
+    }
+
+    /** Left Ctrl+Shift+N: adds the folder of the active pane to the end of the slot. */
+    addShortcut(slot: number): void {
+        if (!isSlot(slot)) {
+            return;
+        }
+        const uri = this.paths[this.active];
+        const where = shortcutPath(uri);
+        if (this.shortcuts[slot].some(s => u.isSame(s.uri, uri))) {
+            void vscode.window.showInformationMessage(`Folder shortcut ${slot} already contains ${where}.`);
+            return;
+        }
+        const slots = this.shortcuts.map(list => list.slice());
+        slots[slot].push({ uri });
+        this.setShortcuts(slots);
+        const count = slots[slot].length;
+        void vscode.window.showInformationMessage(
+            count === 1
+                ? `Added ${where} as folder shortcut ${slot} (Right Ctrl+${slot}).`
+                : `Added ${where} to folder shortcut ${slot}, which now has ${count} folders (Right Ctrl+${slot}).`,
+        );
     }
 
     /** Status line of an external program in the settings dialog. */
@@ -1759,7 +1966,7 @@ export class FileManagerPanel {
         return this.parentTarget(this.paths[pane]) ? this.goUp(pane) : this.showSources();
     }
 
-    /** Ctrl+1 / Ctrl+2 */
+    /** Commands twinPane.viewBrief / viewDetailed (the webview handles Left Ctrl+1 / Left Ctrl+2 itself). */
     setView(view: PaneView['view']): void {
         this.post({ type: 'setView', view });
     }
@@ -1811,6 +2018,7 @@ export class FileManagerPanel {
   </div>
   <div id="popup" hidden></div>
   <div id="modal" hidden></div>
+  <script nonce="${nonce}" src="${media('hotkeys.js')}"></script>
   <script nonce="${nonce}" src="${media('main.js')}"></script>
 </body>
 </html>`;

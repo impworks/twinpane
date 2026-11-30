@@ -47,6 +47,10 @@ export function activate(context: vscode.ExtensionContext): TwinPaneApi {
                 await panel.settings().catch(showError);
             }
         }),
+        // Ctrl+0..9 and Ctrl+Shift+0..9: the webview handles them, as only it can tell the left
+        // Ctrl key from the right one (media/hotkeys.js). The keybinding keeps VS Code's own
+        // commands on these keys (focus editor group N) from running.
+        vscode.commands.registerCommand('twinPane.panelKey', () => undefined),
     );
 
     const panelCommands: Record<string, (p: FileManagerPanel) => Promise<unknown>> = {

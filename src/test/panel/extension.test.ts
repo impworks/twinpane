@@ -2,7 +2,7 @@ import * as assert from 'assert';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { activateExtension, makeTempDir, writeTree } from '../helpers';
+import { activateExtension, EXTENSION_ID, makeTempDir, writeTree } from '../helpers';
 import { FileManagerPanel } from '../../panel';
 import { ArchiveFormat, ArchiveReader } from '../../archives';
 import { SourceProvider } from '../../sources';
@@ -66,7 +66,7 @@ describe('extension', () => {
         });
 
         it('registers every command contributed in package.json', async () => {
-            const ext = vscode.extensions.getExtension('local.twin-pane-commander')!;
+            const ext = vscode.extensions.getExtension(EXTENSION_ID)!;
             const contributed: string[] = ext.packageJSON.contributes.commands.map((c: any) => c.command);
             const all = new Set(await vscode.commands.getCommands(true));
             for (const id of contributed) {
@@ -80,7 +80,7 @@ describe('extension', () => {
         });
 
         it('every keybinding refers to a contributed command and needs the focus context', () => {
-            const ext = vscode.extensions.getExtension('local.twin-pane-commander')!;
+            const ext = vscode.extensions.getExtension(EXTENSION_ID)!;
             const contributed = new Set(ext.packageJSON.contributes.commands.map((c: any) => c.command));
             for (const k of ext.packageJSON.contributes.keybindings) {
                 assert.ok(contributed.has(k.command), k.command);
@@ -89,7 +89,7 @@ describe('extension', () => {
         });
 
         it('the webview buttons only use existing commands', () => {
-            const ext = vscode.extensions.getExtension('local.twin-pane-commander')!;
+            const ext = vscode.extensions.getExtension(EXTENSION_ID)!;
             const contributed = new Set(ext.packageJSON.contributes.commands.map((c: any) => c.command));
             // the F1..F10 labels and commands per modifier layer live in keyLayers of main.js
             const src = fs.readFileSync(path.join(ext.extensionPath, 'media', 'main.js'), 'utf8');

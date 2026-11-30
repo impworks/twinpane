@@ -4,6 +4,9 @@
 (function () {
     // @ts-ignore
     const vscode = acquireVsCodeApi();
+    /** Ctrl+digit keys, see media/hotkeys.js. */
+    const hotkeys = /** @type {any} */ (window).twinPaneHotkeys;
+    const ctrlKeys = hotkeys.createCtrlTracker();
 
     const fontSize = parseFloat(getComputedStyle(document.body).fontSize) || 13;
     const ROW_H = Math.ceil(fontSize * 1.6);
@@ -57,7 +60,7 @@
 
     const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
 
-    /** @type {{ pane: number, items: {group: string, label: string, description: string}[], index: number } | null} */
+    /** @type {Popup | null} */
     let popup = null;
     const popupEl = /** @type {HTMLElement} */ (document.getElementById('popup'));
 
@@ -539,6 +542,12 @@
             popupKey(e);
             return;
         }
+        const hotkey = hotkeys.classify(e, ctrlKeys.side());
+        if (hotkey) {
+            e.preventDefault();
+            if (!e.repeat) runHotkey(hotkey);
+            return;
+        }
         if (e.altKey) return; // Alt+F1, Alt+F7 ... are VS Code keybindings
         const p = panes[active];
         const ctrl = e.ctrlKey || e.metaKey;
@@ -634,6 +643,29 @@
         if (e.key === 'Shift') for (const p of panes) p.shiftMode = null;
     });
 
+    // Capture phase: also while a dialog or popup is open, which stop other handlers
+    window.addEventListener('keydown', e => ctrlKeys.update(e), true);
+    window.addEventListener('keyup', e => ctrlKeys.update(e), true);
+
+    /**
+     * Left Ctrl+1/2: view; Right Ctrl+N: open folder shortcut N; Left Ctrl+Shift+N: add the
+     * current folder to it. The keybindings of these keys in package.json do nothing.
+     * @param {{ kind: string, view?: 'brief' | 'detailed', slot?: number }} k
+     */
+    function runHotkey(k) {
+        switch (k.kind) {
+            case 'view':
+                setView(panes[active], /** @type {'brief' | 'detailed'} */ (k.view));
+                break;
+            case 'open':
+                vscode.postMessage({ type: 'openShortcut', slot: k.slot });
+                break;
+            case 'add':
+                vscode.postMessage({ type: 'addShortcut', slot: k.slot });
+                break;
+        }
+    }
+
     // ----------------------------------------------------------------- mouse
 
     for (const p of panes) {
@@ -724,13 +756,55 @@
     window.addEventListener('mousedown', updateKeyBar, true);
     updateKeyBar(null);
 
-    // ----------------------------------------------------------- source popup
+    // ------------------------------------------------------------------ popups
+    // The source list (Alt+F1) and the menu of a folder shortcut with several folders.
+
+    /**
+     * @typedef {{ label: string, group?: string, description?: string, title?: string, separator?: boolean }} PopupItem
+     * @typedef {{ pane: number, items: PopupItem[], index: number, centered: boolean,
+     *   onPick: (i: number) => void }} Popup
+     */
 
     /** @param {{pane: number, items: {group: string, label: string, description: string}[], current: number}} m */
-    function openPopup(m) {
-        if (!m.items.length) return;
-        setActive(m.pane);
-        popup = { pane: m.pane, items: m.items, index: Math.max(0, m.current) };
+    function openSources(m) {
+        openPopup({
+            pane: m.pane,
+            items: m.items,
+            index: Math.max(0, m.current),
+            centered: false,
+            onPick: i => vscode.postMessage({ type: 'pickSource', pane: m.pane, index: i }),
+        });
+    }
+
+    /**
+     * Folders of a shortcut, then "Edit list...". Paths can be long, so the menu is centered
+     * in the whole window instead of the pane.
+     * @param {{pane: number, slot: number, items: {label: string, title: string}[]}} m
+     */
+    function openShortcuts(m) {
+        const group = `Folder shortcut ${m.slot}`;
+        openPopup({
+            pane: m.pane,
+            items: [
+                ...m.items.map(it => ({ group, label: it.label, title: it.title })),
+                { label: 'Edit list...', separator: true },
+            ],
+            index: 0,
+            centered: true,
+            onPick: i =>
+                vscode.postMessage(
+                    i < m.items.length
+                        ? { type: 'pickShortcut', pane: m.pane, slot: m.slot, index: i }
+                        : { type: 'editShortcuts', slot: m.slot },
+                ),
+        });
+    }
+
+    /** @param {Popup} p */
+    function openPopup(p) {
+        if (!p.items.length) return;
+        setActive(p.pane);
+        popup = p;
         renderPopup();
         syncModal();
     }
@@ -738,6 +812,7 @@
     function closePopup() {
         popup = null;
         popupEl.hidden = true;
+        popupEl.className = '';
         popupEl.replaceChildren();
         syncModal();
     }
@@ -745,8 +820,10 @@
     /** @param {number} i */
     function pickPopup(i) {
         if (!popup) return;
-        vscode.postMessage({ type: 'pickSource', pane: popup.pane, index: i });
+        const { onPick } = popup;
+        // Closed first: the host ignores some messages while the popup is open (modal)
         closePopup();
+        onPick(i);
     }
 
     function renderPopup() {
@@ -754,12 +831,14 @@
         const frag = document.createDocumentFragment();
         let group = '';
         popup.items.forEach((item, i) => {
-            if (item.group !== group) {
+            if (item.separator) frag.append(el('div', 'separator'));
+            if (item.group && item.group !== group) {
                 group = item.group;
                 frag.append(el('span', 'group', group));
             }
             const row = el('div', 'item' + (i === popup?.index ? ' current' : ''));
-            row.append(el('span', 'label', item.label), el('span', 'desc', item.description));
+            row.append(el('span', 'label', item.label), el('span', 'desc', item.description ?? ''));
+            if (item.title) row.title = item.title;
             row.addEventListener('mousedown', ev => {
                 ev.preventDefault();
                 pickPopup(i);
@@ -767,10 +846,16 @@
             frag.append(row);
         });
         popupEl.replaceChildren(frag);
+        popupEl.className = popup.centered ? 'centered' : '';
         popupEl.hidden = false;
-        const rect = panes[popup.pane].el.getBoundingClientRect();
-        popupEl.style.left = Math.max(4, rect.left + (rect.width - popupEl.offsetWidth) / 2) + 'px';
-        popupEl.style.top = rect.top + 2 * ROW_H + 'px';
+        if (popup.centered) {
+            popupEl.style.left = Math.max(4, (window.innerWidth - popupEl.offsetWidth) / 2) + 'px';
+            popupEl.style.top = Math.max(4, (window.innerHeight - popupEl.offsetHeight) / 2) + 'px';
+        } else {
+            const rect = panes[popup.pane].el.getBoundingClientRect();
+            popupEl.style.left = Math.max(4, rect.left + (rect.width - popupEl.offsetWidth) / 2) + 'px';
+            popupEl.style.top = rect.top + 2 * ROW_H + 'px';
+        }
         popupEl.querySelector('.current')?.scrollIntoView({ block: 'nearest' });
     }
 
@@ -852,8 +937,12 @@
      *   extensionFrom?: { id: string, map: Record<string, string> }, last?: string }} DialogRule
      * @typedef {{ spec: DialogSpec, onDone: (r: DialogResult | undefined) => void, inputs: Map<string, DialogInput>,
      *   required: Set<string>, patterns: Map<string, RegExp>, rules: DialogRule[], box: HTMLElement,
-     *   onAction?: (field: string, action: string) => void, statuses: Map<string, HTMLElement>,
-     *   afterShow?: (() => void)[] }} OpenDialog
+     *   onAction?: (field: string, action: string, value?: string) => void,
+     *   updaters: Map<string, (update: any) => void>, values: Map<string, () => string>,
+     *   validators: (() => boolean)[], afterShow?: (() => void)[] }} OpenDialog
+     *
+     * `updaters`: per field id, applies a "dialogUpdate" of the host. `values` and `validators`:
+     * fields with their own value (e.g. the folder shortcuts editor) and checks run on OK.
      */
 
     /** @type {OpenDialog | null} */
@@ -893,6 +982,14 @@
         wrap.replaceChildren(head, state);
         if (f.detail) wrap.append(el('div', 'muted mono small status-detail', f.detail));
         if (f.note) wrap.append(el('div', 'muted small', f.note));
+    }
+
+    /** Activates the tab of each tab panel, by panel. @type {WeakMap<HTMLElement, () => void>} */
+    const tabActivators = new WeakMap();
+
+    /** Shows the tab that contains `node`, so it can get the focus. @param {Element} node */
+    function revealInTabs(node) {
+        for (let n = node.parentElement; n; n = n.parentElement) tabActivators.get(n)?.();
     }
 
     /** @param {HTMLElement} wrap @param {string} uid @param {string | undefined} text */
@@ -1070,28 +1167,280 @@
                     for (const [i, t] of f.tabs.entries()) {
                         const tab = /** @type {HTMLButtonElement} */ (el('button', 'tab', t.label));
                         tab.type = 'button';
+                        tab.dataset.id = t.id;
                         tab.setAttribute('role', 'tab');
                         tab.addEventListener('click', () => select(i));
                         const panel = el('div', 'tabpanel');
                         panel.setAttribute('role', 'tabpanel');
+                        tabActivators.set(panel, () => select(i));
                         buildFields(t.fields, panel, d, afterShow);
                         strip.append(tab);
                         wrap.append(panel);
                         all.push({ tab, panel });
                     }
-                    select(0);
+                    select(Math.max(0, f.tabs.findIndex((/** @type {any} */ t) => t.id === f.active)));
                     parent.append(wrap);
                     break;
                 }
                 case 'status': {
                     const wrap = el('div', 'field status-field');
                     renderStatusField(wrap, f, d);
-                    d.statuses.set(f.id, wrap);
+                    // A program was selected or checked: the field is replaced
+                    d.updaters.set(f.id, next => {
+                        const focusedAction = wrap.contains(document.activeElement);
+                        renderStatusField(wrap, next, d);
+                        if (focusedAction) /** @type {HTMLElement | null} */ (wrap.querySelector('button:not(:disabled)'))?.focus();
+                    });
                     parent.append(wrap);
                     break;
                 }
+                case 'shortcuts':
+                    buildShortcuts(f, parent, d, uid);
+                    break;
             }
         }
+    }
+
+    /** Slots in keyboard order. */
+    const SLOT_ORDER = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0];
+
+    /**
+     * Folder shortcuts editor (see ShortcutsField in src/panel.ts): slot buttons, the folders
+     * of the slot, and path / name inputs for the selected folder.
+     * @param {any} f @param {HTMLElement} parent @param {OpenDialog} d @param {string} uid
+     */
+    function buildShortcuts(f, parent, d, uid) {
+        /** @type {Map<number, {path: string, name: string}[]>} */
+        const slots = new Map(SLOT_ORDER.map(n => [n, []]));
+        for (const s of f.slots ?? []) {
+            if (slots.has(s.slot)) {
+                slots.set(
+                    s.slot,
+                    (s.items ?? []).map((/** @type {any} */ i) => ({ path: String(i.path ?? ''), name: String(i.name ?? '') })),
+                );
+            }
+        }
+        let slot = slots.has(f.slot) ? f.slot : 1;
+        const items = () => /** @type {{path: string, name: string}[]} */ (slots.get(slot));
+        let sel = items().length ? 0 : -1;
+
+        /**
+         * @param {string} label @param {string} title @param {() => void} onClick
+         * @returns {HTMLButtonElement}
+         */
+        const button = (label, title, onClick) => {
+            const b = /** @type {HTMLButtonElement} */ (el('button', 'secondary small', label));
+            b.type = 'button';
+            b.title = title;
+            b.addEventListener('click', onClick);
+            return b;
+        };
+
+        const wrap = el('div', 'field shortcuts');
+
+        // Slot buttons; one tab stop, the arrow keys move between them
+        const strip = el('div', 'slots');
+        strip.setAttribute('role', 'tablist');
+        strip.setAttribute('aria-label', 'Slot');
+        const slotButtons = SLOT_ORDER.map(n => {
+            const b = /** @type {HTMLButtonElement} */ (el('button', 'slot', String(n)));
+            b.type = 'button';
+            b.setAttribute('role', 'tab');
+            b.addEventListener('click', () => selectSlot(n));
+            b.addEventListener('keydown', e => {
+                const step = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+                if (!step) return;
+                e.preventDefault();
+                const next = SLOT_ORDER[(SLOT_ORDER.indexOf(n) + step + SLOT_ORDER.length) % SLOT_ORDER.length];
+                selectSlot(next);
+                slotButtons[SLOT_ORDER.indexOf(next)].focus();
+            });
+            return b;
+        });
+        const slotLabel = el('span', 'label', 'Slot');
+        strip.append(slotLabel, ...slotButtons);
+
+        // Folders of the slot
+        const list = el('div', 'shortcut-list');
+        list.tabIndex = 0;
+        list.setAttribute('role', 'listbox');
+        list.setAttribute('aria-label', 'Folders');
+        list.addEventListener('keydown', e => {
+            const n = items().length;
+            if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                const step = e.key === 'ArrowUp' ? -1 : 1;
+                e.preventDefault();
+                if (e.ctrlKey || e.altKey) moveSelected(step);
+                else if (n) select(Math.max(0, Math.min(n - 1, sel + step)));
+            } else if (e.key === 'Home' || e.key === 'End') {
+                e.preventDefault();
+                if (n) select(e.key === 'Home' ? 0 : n - 1);
+            } else if (e.key === 'Delete') {
+                e.preventDefault();
+                remove();
+            } else if (e.key === 'Insert') {
+                e.preventDefault();
+                add();
+            }
+        });
+
+        const addBtn = button('Add', 'Add a folder (Insert); the path starts as the current folder', () => add());
+        const removeBtn = button('Remove', 'Remove the selected folder (Delete)', () => remove());
+        const upBtn = button('Move up', 'Move the selected folder up (Ctrl+Up)', () => moveSelected(-1));
+        const downBtn = button('Move down', 'Move the selected folder down (Ctrl+Down)', () => moveSelected(1));
+        const actions = el('div', 'shortcut-actions');
+        actions.append(addBtn, removeBtn, upBtn, downBtn);
+
+        // Path and name of the selected folder
+        /** @param {string} label @param {string} id @param {string} placeholder */
+        const input = (label, id, placeholder) => {
+            const row = el('div', 'field inline');
+            const inp = /** @type {HTMLInputElement} */ (el('input', 'mono'));
+            inp.type = 'text';
+            inp.id = `${uid}-${id}`;
+            inp.spellcheck = false;
+            inp.autocomplete = 'off';
+            inp.placeholder = placeholder;
+            addLabel(row, inp.id, label);
+            row.append(inp);
+            return { row, inp };
+        };
+        const pathField = input('Path', 'path', 'Folder path, e.g. C:\\Projects or /home/me/projects');
+        const browseBtn = button('Browse...', 'Select the folder', () => d.onAction?.(f.id, 'browse', pathField.inp.value));
+        pathField.row.append(browseBtn);
+        const nameField = input('Name', 'name', 'Optional; shown instead of the path');
+        nameField.inp.classList.remove('mono');
+        pathField.inp.addEventListener('input', () => {
+            if (sel < 0) return;
+            items()[sel].path = pathField.inp.value;
+            pathField.inp.classList.remove('invalid');
+            renderList();
+        });
+        nameField.inp.addEventListener('input', () => {
+            if (sel < 0) return;
+            items()[sel].name = nameField.inp.value;
+            renderList();
+        });
+
+        wrap.append(strip, list, actions, pathField.row, nameField.row);
+        parent.append(wrap);
+
+        /** @param {number} n */
+        function selectSlot(n) {
+            if (n === slot) return;
+            slot = n;
+            sel = items().length ? 0 : -1;
+            refresh();
+        }
+
+        /** @param {number} i */
+        function select(i) {
+            sel = i;
+            refresh();
+        }
+
+        function add() {
+            const here = panes[active].path;
+            items().push({ path: here, name: '' });
+            sel = items().length - 1;
+            refresh();
+            pathField.inp.focus();
+            pathField.inp.select();
+        }
+
+        function remove() {
+            if (sel < 0) return;
+            items().splice(sel, 1);
+            sel = Math.min(sel, items().length - 1);
+            refresh();
+            if (sel < 0) addBtn.focus();
+        }
+
+        /** @param {number} step */
+        function moveSelected(step) {
+            const arr = items();
+            const to = sel + step;
+            if (sel < 0 || to < 0 || to >= arr.length) return;
+            [arr[sel], arr[to]] = [arr[to], arr[sel]];
+            sel = to;
+            refresh();
+        }
+
+        function renderList() {
+            const rows = items().map((it, i) => {
+                const row = el('div', 'shortcut' + (i === sel ? ' current' : ''));
+                row.setAttribute('role', 'option');
+                row.setAttribute('aria-selected', String(i === sel));
+                row.append(
+                    el('span', 'name' + (it.name.trim() ? '' : ' muted'), it.name.trim() || '(no name)'),
+                    el('span', 'path mono', it.path),
+                );
+                row.title = it.path;
+                row.addEventListener('mousedown', () => select(i));
+                return row;
+            });
+            if (!rows.length) {
+                rows.push(el('div', 'empty muted', `No folders. Add one here or press Left Ctrl+Shift+${slot} in a folder.`));
+            }
+            list.replaceChildren(...rows);
+            list.querySelector('.current')?.scrollIntoView({ block: 'nearest' });
+            slotButtons.forEach((b, i) => {
+                const n = SLOT_ORDER[i];
+                const count = /** @type {any[]} */ (slots.get(n)).length;
+                b.classList.toggle('active', n === slot);
+                b.classList.toggle('used', count > 0);
+                b.setAttribute('aria-selected', String(n === slot));
+                b.tabIndex = n === slot ? 0 : -1;
+                b.title = `Right Ctrl+${n}: ${count ? `${count} folder${count > 1 ? 's' : ''}` : 'empty'}`;
+            });
+        }
+
+        function refresh() {
+            renderList();
+            const has = sel >= 0;
+            const it = has ? items()[sel] : undefined;
+            pathField.inp.value = it?.path ?? '';
+            nameField.inp.value = it?.name ?? '';
+            pathField.inp.classList.remove('invalid');
+            for (const x of [pathField.inp, nameField.inp, browseBtn, removeBtn]) x.disabled = !has;
+            pathField.row.classList.toggle('disabled', !has);
+            nameField.row.classList.toggle('disabled', !has);
+            upBtn.disabled = !has || sel === 0;
+            downBtn.disabled = !has || sel === items().length - 1;
+        }
+
+        refresh();
+
+        d.values.set(f.id, () =>
+            JSON.stringify(
+                SLOT_ORDER.map(n => ({
+                    slot: n,
+                    items: /** @type {{path: string, name: string}[]} */ (slots.get(n)).map(i => ({ path: i.path.trim(), name: i.name.trim() })),
+                })),
+            ),
+        );
+        // Every folder needs a path
+        d.validators.push(() => {
+            for (const n of SLOT_ORDER) {
+                const i = /** @type {{path: string}[]} */ (slots.get(n)).findIndex(it => !it.path.trim());
+                if (i < 0) continue;
+                slot = n;
+                sel = i;
+                refresh();
+                revealInTabs(wrap);
+                pathField.inp.classList.add('invalid');
+                pathField.inp.focus();
+                return false;
+            }
+            return true;
+        });
+        // "Browse...": the host sends the chosen path
+        d.updaters.set(f.id, (/** @type {{ path?: string }} */ u) => {
+            if (typeof u.path !== 'string' || sel < 0) return;
+            items()[sel].path = u.path;
+            refresh();
+            pathField.inp.focus();
+        });
     }
 
     /** Value of an input for conditions; disabled inputs have none. @param {DialogInput | undefined} input */
@@ -1147,9 +1496,9 @@
 
     /**
      * Shows a modal dialog. Enter triggers the primary button, Escape cancels.
-     * `onAction` gets clicks on the buttons of status fields, which keep the dialog open.
+     * `onAction` gets clicks on field buttons (status fields, "Browse..."), which keep the dialog open.
      * @param {DialogSpec & { wide?: boolean }} spec @param {(r: DialogResult | undefined) => void} onDone
-     * @param {(field: string, action: string) => void} [onAction]
+     * @param {(field: string, action: string, value?: string) => void} [onAction]
      */
     function openDialog(spec, onDone, onAction) {
         if (dialog) finishDialog(undefined);
@@ -1158,7 +1507,19 @@
         box.setAttribute('role', 'dialog');
         box.setAttribute('aria-modal', 'true');
         /** @type {OpenDialog} */
-        const d = { spec, onDone, inputs: new Map(), required: new Set(), patterns: new Map(), rules: [], box, onAction, statuses: new Map() };
+        const d = {
+            spec,
+            onDone,
+            inputs: new Map(),
+            required: new Set(),
+            patterns: new Map(),
+            rules: [],
+            box,
+            onAction,
+            updaters: new Map(),
+            values: new Map(),
+            validators: [],
+        };
         dialog = d;
         fillDialog(d, spec);
         modalEl.replaceChildren(box);
@@ -1175,7 +1536,16 @@
     function replaceDialog(spec) {
         const d = dialog;
         if (!d) return;
-        Object.assign(d, { spec, inputs: new Map(), required: new Set(), patterns: new Map(), rules: [], statuses: new Map() });
+        Object.assign(d, {
+            spec,
+            inputs: new Map(),
+            required: new Set(),
+            patterns: new Map(),
+            rules: [],
+            updaters: new Map(),
+            values: new Map(),
+            validators: [],
+        });
         d.box.className = spec.wide ? 'dialog wide' : 'dialog';
         fillDialog(d, spec);
         focusDialog(d);
@@ -1222,8 +1592,10 @@
 
     /** Focuses the first editable text field, else the primary button. @param {OpenDialog} d */
     function focusDialog(d) {
+        // Not one on a hidden tab
+        const inputs = d.box.querySelectorAll('input[type=text]:not([readonly]):not(:disabled), input[type=password]:not(:disabled)');
         const first =
-            d.box.querySelector('input[type=text]:not([readonly]):not(:disabled), input[type=password]:not(:disabled)') ??
+            [...inputs].find(x => /** @type {HTMLElement} */ (x).offsetParent !== null) ??
             d.box.querySelector('button.primary:not(:disabled)');
         if (first) /** @type {HTMLElement} */ (first).focus();
         else {
@@ -1259,11 +1631,14 @@
                 const v = String(values[id]);
                 const pattern = d.patterns.get(id);
                 if ((d.required.has(id) && !v.trim()) || (pattern && v.trim() && !pattern.test(v))) {
+                    revealInTabs(input);
                     input.classList.add('invalid');
                     input.focus();
                     return;
                 }
             }
+            if (!d.validators.every(check => check())) return;
+            for (const [id, value] of d.values) values[id] = value();
             result = { button, values };
         }
         dialog = null;
@@ -1370,7 +1745,10 @@
                 setActive(m.pane);
                 break;
             case 'showSources':
-                openPopup(m);
+                openSources(m);
+                break;
+            case 'showShortcuts':
+                openShortcuts(m);
                 break;
             case 'setView':
                 setView(panes[active], m.view);
@@ -1413,7 +1791,7 @@
                         if (dialogHostId === id) dialogHostId = 0;
                         vscode.postMessage({ type: 'dialogResult', id, result });
                     },
-                    (field, action) => vscode.postMessage({ type: 'dialogAction', id, field, action }),
+                    (field, action, value) => vscode.postMessage({ type: 'dialogAction', id, field, action, value }),
                 );
                 dialogHostId = id;
                 break;
@@ -1421,16 +1799,10 @@
             case 'dialogReplace':
                 if (dialog && dialogHostId === m.id) replaceDialog(m.spec);
                 break;
-            case 'dialogUpdate': {
-                // A status field of the open dialog changed (e.g. a program was selected)
-                const wrap = dialog && dialogHostId === m.id ? dialog.statuses.get(m.field.id) : undefined;
-                if (dialog && wrap) {
-                    const focusedAction = wrap.contains(document.activeElement);
-                    renderStatusField(wrap, m.field, dialog);
-                    if (focusedAction) /** @type {HTMLElement | null} */ (wrap.querySelector('button:not(:disabled)'))?.focus();
-                }
+            case 'dialogUpdate':
+                // A field of the open dialog changed (e.g. a program or a folder was selected)
+                if (dialog && dialogHostId === m.id) dialog.updaters.get(m.field.id)?.(m.field);
                 break;
-            }
         }
     });
 
@@ -1446,6 +1818,7 @@
     window.addEventListener('focus', () => vscode.postMessage({ type: 'focus', focused: true }));
     window.addEventListener('blur', () => {
         for (const p of panes) p.shiftMode = null;
+        ctrlKeys.reset();
         updateKeyBar(null); // the keyup of a held modifier goes elsewhere
         vscode.postMessage({ type: 'focus', focused: false });
     });
