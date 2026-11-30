@@ -1,0 +1,92 @@
+import * as vscode from 'vscode';
+import { FileManagerPanel, Services } from './panel';
+import { DrivesSourceProvider, PlacesSourceProvider, SourceProvider, SourceRegistry } from './sources';
+import { ArchiveFormat, ArchiveRegistry } from './archives';
+import { ArchiveFileSystemProvider, ArchiveManager } from './archive/manager';
+import { ZipFormat } from './archive/zip';
+import { TarFormat } from './archive/tar';
+import { SevenZipFormat, SevenZipReadOnlyFormat, SevenZipTarFormat } from './archive/sevenzip';
+import { RarFormat } from './archive/rar';
+import { ExternalTools } from './tools';
+import { showError } from './util';
+
+/** Public API returned from activate(), so other extensions can add sources and archive formats. */
+export interface TwinPaneApi {
+    registerSourceProvider(provider: SourceProvider): vscode.Disposable;
+    registerArchiveFormat(format: ArchiveFormat): vscode.Disposable;
+}
+
+export function activate(context: vscode.ExtensionContext): TwinPaneApi {
+    const sources = new SourceRegistry();
+    const formats = new ArchiveRegistry();
+    const archives = new ArchiveManager(formats);
+    const tools = new ExternalTools();
+    const services: Services = { context, sources, archives, tools };
+
+    context.subscriptions.push(
+        sources.register(new DrivesSourceProvider()),
+        sources.register(new PlacesSourceProvider()),
+        // The first one is the default in the "Create archive" dialog
+        formats.register(new ZipFormat()),
+        ...TarFormat.all().map(f => formats.register(f)),
+        // Through external programs; disabled in the dialogs while the program is missing
+        formats.register(new SevenZipFormat(tools)),
+        formats.register(new RarFormat(tools)),
+        // Read-only; after the TAR formats, so .tar.gz is not taken for a plain .gz
+        ...SevenZipTarFormat.all(tools).map(f => formats.register(f)),
+        ...SevenZipReadOnlyFormat.all(tools).map(f => formats.register(f)),
+        tools,
+        archives,
+        ArchiveFileSystemProvider.register(archives),
+        vscode.commands.registerCommand('twinPane.open', () => FileManagerPanel.show(services)),
+        // Also from the command palette: opens the file manager first if needed
+        vscode.commands.registerCommand('twinPane.settings', async () => {
+            FileManagerPanel.show(services);
+            const panel = FileManagerPanel.current;
+            if (panel && !panel.modal) {
+                await panel.settings().catch(showError);
+            }
+        }),
+    );
+
+    const panelCommands: Record<string, (p: FileManagerPanel) => Promise<unknown>> = {
+        'twinPane.edit': p => p.edit(),
+        'twinPane.createFile': p => p.createFile(),
+        'twinPane.copy': p => p.copyOrMove('copy'),
+        'twinPane.move': p => p.copyOrMove('move'),
+        'twinPane.link': p => p.link(),
+        'twinPane.rename': p => p.rename(),
+        'twinPane.mkdir': p => p.mkdir(),
+        'twinPane.delete': p => p.delete(false),
+        'twinPane.deletePermanently': p => p.delete(true),
+        'twinPane.sources': p => p.showSources(),
+        'twinPane.search': p => p.search(),
+        'twinPane.enterArchive': p => p.enterArchive(),
+        'twinPane.createArchive': p => p.createArchive(),
+        'twinPane.up': p => p.up(),
+        'twinPane.refresh': p => p.refreshAll(),
+        'twinPane.attributes': p => p.attributes(),
+        'twinPane.viewBrief': async p => p.setView('brief'),
+        'twinPane.viewDetailed': async p => p.setView('detailed'),
+    };
+    for (const [id, run] of Object.entries(panelCommands)) {
+        context.subscriptions.push(
+            vscode.commands.registerCommand(id, async () => {
+                const panel = FileManagerPanel.current;
+                // Keys typed into a dialog still reach VS Code keybindings (Delete, F5...)
+                if (panel && !panel.modal) {
+                    await run(panel).catch(showError);
+                }
+            }),
+        );
+    }
+
+    return {
+        registerSourceProvider: p => sources.register(p),
+        registerArchiveFormat: f => formats.register(f),
+    };
+}
+
+export function deactivate(): void {
+    // nothing to clean up beyond context.subscriptions
+}

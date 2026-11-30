@@ -1,0 +1,70 @@
+import * as vscode from 'vscode';
+import * as path from 'path';
+import { parseArchiveUri } from './archive/uri';
+
+const DRIVE_ROOT = /^\/[a-zA-Z]:\/?$/;
+const CASE_INSENSITIVE_FS = process.platform !== 'linux';
+
+export function isRoot(uri: vscode.Uri): boolean {
+    const p = uri.path;
+    return p === '' || p === '/' || (uri.scheme === 'file' && DRIVE_ROOT.test(p));
+}
+
+/** Parent folder, or undefined at the root of a drive / file system. */
+export function parentOf(uri: vscode.Uri): vscode.Uri | undefined {
+    if (isRoot(uri)) {
+        return undefined;
+    }
+    let p = path.posix.dirname(uri.path.replace(/\/+$/, ''));
+    if (/^\/[a-zA-Z]:$/.test(p)) {
+        p += '/'; // "c:" alone would mean "current dir on drive C"
+    }
+    return uri.with({ path: p });
+}
+
+export function basename(uri: vscode.Uri): string {
+    return path.posix.basename(uri.path.replace(/\/+$/, ''));
+}
+
+/** File system path, URI, or "C:\x\file.zip > /inner/path" for archive contents. */
+export function displayPath(uri: vscode.Uri): string {
+    const archive = parseArchiveUri(uri);
+    if (archive) {
+        return `${displayPath(archive.file)} > ${archive.path}`;
+    }
+    return uri.scheme === 'file' ? uri.fsPath : uri.toString(true);
+}
+
+/** displayPath of a folder; folders inside archives get a trailing slash. */
+export function displayDir(uri: vscode.Uri): string {
+    const s = displayPath(uri);
+    return parseArchiveUri(uri) && !s.endsWith('/') ? s + '/' : s;
+}
+
+/** Interprets user input as an absolute path, a URI (scheme://...) or a path relative to `base`. */
+export function parseUserPath(input: string, base: vscode.Uri): vscode.Uri {
+    const s = input.trim();
+    if (/^[a-zA-Z][\w+.-]+:\/\//.test(s)) {
+        return vscode.Uri.parse(s);
+    }
+    if (path.isAbsolute(s)) {
+        return vscode.Uri.file(s);
+    }
+    return vscode.Uri.joinPath(base, s.replace(/\\/g, '/'));
+}
+
+function key(uri: vscode.Uri): string {
+    let p = uri.path.replace(/\/+$/, '');
+    if (uri.scheme === 'file' && CASE_INSENSITIVE_FS) {
+        p = p.toLowerCase();
+    }
+    return `${uri.scheme}://${uri.authority.toLowerCase()}${p}`;
+}
+
+export function isSame(a: vscode.Uri, b: vscode.Uri): boolean {
+    return key(a) === key(b);
+}
+
+export function isInside(child: vscode.Uri, parent: vscode.Uri): boolean {
+    return key(child).startsWith(key(parent) + '/');
+}

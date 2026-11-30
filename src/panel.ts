@@ -1,0 +1,1816 @@
+import * as vscode from 'vscode';
+import * as crypto from 'crypto';
+import * as fsp from 'fs/promises';
+import * as os from 'os';
+import * as path from 'path';
+import * as u from './uriUtil';
+import { Entry, isDirStat, readEntries, tryStat } from './fsx';
+import {
+    ConflictAction,
+    ConflictAnswer,
+    ConflictInfo,
+    ConflictStrategy,
+    createDirectoryAny,
+    createLinks,
+    deleteItems,
+    LINK_TYPE_LABELS,
+    LinkType,
+    linkTypeProblem,
+    readAny,
+    transfer,
+    writeFileAny,
+} from './fsops';
+import { searchFiles, SearchScope } from './search';
+import { SourceItem, SourceRegistry } from './sources';
+import {
+    ArchiveFormat,
+    COMPRESSION_LABELS,
+    CompressionLevel,
+    ENCRYPTION_LABELS,
+    EncryptionMode,
+    MIN_VOLUME_SIZE,
+    parseSize,
+    SIZE_PATTERN,
+} from './archives';
+import { ArchiveManager, ArchiveWriteSettings, readOnlyMessage } from './archive/manager';
+import { ExternalTools, ToolId, TOOLS, ToolStatus } from './tools';
+import { archiveUri, isArchiveUri, parseArchiveUri } from './archive/uri';
+import { IconResolver, IconThemeLocation, locateIconTheme } from './icons';
+import { DATE_PATTERN, formatBytes, formatDate, parseDate, showError } from './util';
+import { attributeProvider, AttrId, ItemProps, PropsChange, TimeId } from './attributes';
+
+export interface Services {
+    context: vscode.ExtensionContext;
+    sources: SourceRegistry;
+    archives: ArchiveManager;
+    tools: ExternalTools;
+}
+
+/** Cursor and selection as reported by the webview. */
+interface PaneUi {
+    cursor?: string;
+    selected: string[];
+}
+
+interface UiState {
+    active: number;
+    panes: PaneUi[];
+}
+
+/** View mode and sort order of a pane; owned by the webview, persisted here. */
+interface PaneView {
+    view: 'brief' | 'detailed';
+    sortKey: 'name' | 'ext' | 'size' | 'mtime';
+    sortDesc: boolean;
+}
+
+// ----------------------------------------------------------------- dialogs
+
+/**
+ * A field is enabled only while the value of field `id` is (`in`) or is not (`notIn`) one of
+ * the given values. Disabled fields have no value for other conditions.
+ */
+interface Condition {
+    id: string;
+    in?: (string | boolean)[];
+    notIn?: (string | boolean)[];
+}
+
+/** Fields of a custom dialog rendered by the webview (media/main.js, openDialog). */
+type DialogField =
+    | {
+          kind: 'text';
+          id: string;
+          label?: string;
+          value?: string;
+          /** Initial selection: whole text (default), caret at end, or a range. */
+          select?: 'all' | 'end' | [number, number];
+          required?: boolean;
+          mono?: boolean;
+          readonly?: boolean;
+          placeholder?: string;
+          title?: string;
+          /** Label to the left of the input instead of above it. */
+          inline?: boolean;
+          /** Regular expression (case-insensitive) the value must match. */
+          pattern?: string;
+          when?: Condition[];
+          /** Replaces the extension when select `id` changes; `map` gives the extension per value. */
+          extensionFrom?: { id: string; map: Record<string, string> };
+      }
+    | { kind: 'password'; id: string; label?: string; value?: string; required?: boolean; when?: Condition[] }
+    | {
+          kind: 'select';
+          id: string;
+          label: string;
+          value: string;
+          options: { value: string; label: string; disabled?: boolean }[];
+          title?: string;
+          when?: Condition[];
+          /** Only these options are enabled, depending on the value of select `id`. */
+          allowed?: { id: string; map: Record<string, string[]> };
+          /** Shown as the tooltip of an (i) icon next to the dropdown. */
+          info?: string;
+      }
+    | {
+          kind: 'checkbox';
+          id: string;
+          label: string;
+          /** "mixed": indeterminate, e.g. items differ; it can be cycled back and is returned as "mixed". */
+          value?: boolean | 'mixed';
+          disabled?: boolean;
+          title?: string;
+          when?: Condition[];
+          /** A button next to the checkbox, e.g. "Configure..." */
+          button?: { label: string; disabled?: boolean; title?: string };
+      }
+    | { kind: 'message'; text: string; muted?: boolean; mono?: boolean; error?: boolean }
+    | { kind: 'info'; rows: [string, string][] }
+    | { kind: 'group'; label: string; fields: DialogField[]; columns?: number }
+    | { kind: 'tabs'; tabs: { id: string; label: string; fields: DialogField[] }[] }
+    | StatusField;
+
+/**
+ * A status line with action buttons. Clicking a button does not close the dialog: the host
+ * gets the action (see `dialog`) and may replace the field with an updated one.
+ */
+interface StatusField {
+    kind: 'status';
+    id: string;
+    label: string;
+    /** Muted text under the label: what the item is for. */
+    description?: string;
+    state: 'ok' | 'error' | 'warning' | 'busy';
+    text: string;
+    /** Second line, e.g. the path of a program. */
+    detail?: string;
+    note?: string;
+    actions?: { id: string; label: string; title?: string }[];
+}
+
+/** Runs a status field action; `update` replaces a status field of the open dialog. */
+type DialogActionHandler = (field: string, action: string, update: (field: StatusField) => void) => Promise<void>;
+
+interface DialogSpec {
+    title: string;
+    /** A wider dialog, e.g. for settings showing paths. */
+    wide?: boolean;
+    /**
+     * Shown in the bottom left corner while the data is loaded; all fields and buttons except
+     * Cancel are disabled until the dialog is replaced (see DialogHandle).
+     */
+    loading?: string;
+    fields: DialogField[];
+    /** The first button marked primary is triggered by Enter; Escape or id "cancel" cancels. */
+    buttons: { id: string; label: string; primary?: boolean; danger?: boolean }[];
+}
+
+interface DialogResult {
+    button: string;
+    values: Record<string, string | boolean>;
+}
+
+/** A dialog shown before its contents are complete. */
+interface DialogHandle {
+    result: Promise<DialogResult | undefined>;
+    /** Rebuilds the open dialog; false if it was closed in the meantime. */
+    replace(spec: DialogSpec): boolean;
+}
+
+const CANCEL = { id: 'cancel', label: 'Cancel' };
+
+const CONFLICT_OPTIONS: { value: ConflictStrategy; label: string }[] = [
+    { value: 'ask', label: 'Ask' },
+    { value: 'skip', label: 'Skip' },
+    { value: 'overwrite', label: 'Overwrite' },
+    { value: 'overwriteNewer', label: 'Overwrite if newer' },
+    { value: 'rename', label: 'Rename (append 1, 2, ...)' },
+];
+
+const NOT_IMPLEMENTED = 'Not implemented yet';
+
+const FILTER_FIELD: DialogField = {
+    kind: 'checkbox',
+    id: 'filter',
+    label: 'Use filter',
+    disabled: true,
+    title: NOT_IMPLEMENTED,
+    button: { label: 'Filter...', disabled: true, title: NOT_IMPLEMENTED },
+};
+
+type SearchLocation = 'subfolders' | 'current' | 'selected';
+
+// ----------------------------------------------------------- view settings
+
+type DateFormat = 'YYYY-MM-DD' | 'YYYY-MM-DD HH:mm' | 'YYYY-MM-DD HH:mm:ss';
+
+const DATE_FORMAT_OPTIONS: { value: DateFormat; label: string }[] = [
+    { value: 'YYYY-MM-DD', label: 'Date (YYYY-MM-DD)' },
+    { value: 'YYYY-MM-DD HH:mm', label: 'Time (YYYY-MM-DD HH:mm)' },
+    { value: 'YYYY-MM-DD HH:mm:ss', label: 'Precise time (YYYY-MM-DD HH:mm:ss)' },
+];
+
+/** Display settings sent to the webview; stored in the VS Code configuration. */
+interface ViewSettings {
+    showExt: boolean;
+    dateFormat: DateFormat;
+    showHidden: boolean;
+}
+
+/** Configuration section and key of each view setting. */
+const VIEW_SETTING_KEYS: Record<keyof ViewSettings, [string, string]> = {
+    showExt: ['twinPane.detailedView', 'showExtensionColumn'],
+    dateFormat: ['twinPane.detailedView', 'dateFormat'],
+    showHidden: ['twinPane.view', 'showHiddenFiles'],
+};
+
+function readViewSettings(): ViewSettings {
+    const get = <T>(key: keyof ViewSettings, fallback: T): T => {
+        const [section, name] = VIEW_SETTING_KEYS[key];
+        return vscode.workspace.getConfiguration(section).get<T>(name, fallback);
+    };
+    const dateFormat = get<string>('dateFormat', 'YYYY-MM-DD HH:mm');
+    return {
+        showExt: get('showExt', false),
+        dateFormat: DATE_FORMAT_OPTIONS.some(o => o.value === dateFormat) ? (dateFormat as DateFormat) : 'YYYY-MM-DD HH:mm',
+        showHidden: get('showHidden', true),
+    };
+}
+
+/**
+ * Stores the changed view settings. A value set for the workspace would hide a user setting,
+ * so it is changed there; everything else goes to the user settings.
+ */
+async function writeViewSettings(changed: Partial<ViewSettings>): Promise<void> {
+    for (const [key, value] of Object.entries(changed) as [keyof ViewSettings, unknown][]) {
+        const [section, name] = VIEW_SETTING_KEYS[key];
+        const config = vscode.workspace.getConfiguration(section);
+        const target =
+            config.inspect(name)?.workspaceValue !== undefined
+                ? vscode.ConfigurationTarget.Workspace
+                : vscode.ConfigurationTarget.Global;
+        await config.update(name, value, target);
+    }
+}
+
+const TOOL_IDS = Object.keys(TOOLS) as ToolId[];
+const COMPRESSION_LEVELS = Object.keys(COMPRESSION_LABELS) as CompressionLevel[];
+const ENCRYPTION_MODES = Object.keys(ENCRYPTION_LABELS) as EncryptionMode[];
+
+// ---------------------------------------------------------------- messages
+
+type Inbound =
+    | { type: 'ready' }
+    | { type: 'state'; state: UiState }
+    | { type: 'viewState'; panes: PaneView[] }
+    | { type: 'focus'; focused: boolean }
+    | { type: 'modal'; open: boolean }
+    | { type: 'activate'; pane: number; name: string }
+    | { type: 'openExternal'; pane: number; name: string }
+    | { type: 'up'; pane: number }
+    | { type: 'pickSource'; pane: number; index: number }
+    | { type: 'command'; id: string }
+    | { type: 'dialogResult'; id: number; result?: DialogResult }
+    | { type: 'dialogAction'; id: number; field: string; action: string };
+
+interface NavOptions {
+    /** Name to put the cursor on. */
+    focus?: string;
+    clearSelection?: boolean;
+}
+
+const PATHS_KEY = 'twinPane.paths';
+const VIEWS_KEY = 'twinPane.views';
+const FOCUS_CONTEXT = 'twinPane.focused';
+
+/**
+ * Owns the webview tab. The host side keeps the folder of each pane and does all
+ * file system work; the webview owns rendering, cursor, selection and dialogs.
+ */
+export class FileManagerPanel {
+    static current: FileManagerPanel | undefined;
+    static readonly viewType = 'twinPane.view';
+    /** Pending globalState writes of all panels, see saveState(). */
+    static saving: Promise<void> = Promise.resolve();
+
+    private readonly paths: vscode.Uri[];
+    private readonly listings: Map<string, Entry>[] = [new Map(), new Map()];
+    private ui: UiState = { active: 0, panes: [{ selected: [] }, { selected: [] }] };
+    private sourceItems: SourceItem[] = [];
+    private focused = false;
+    private lastSearch: { mask: string; text: string; caseSensitive: boolean; location: SearchLocation } = {
+        mask: '*.*',
+        text: '',
+        caseSensitive: false,
+        location: 'subfolders',
+    };
+    private icons = new IconResolver();
+    private readonly resourceRoots: vscode.Uri[];
+    /** A dialog or popup is open in the webview (including ones the webview opened itself). */
+    private webviewModal = false;
+    private dialogSeq = 0;
+    private readonly dialogs = new Map<number, (r: DialogResult | undefined) => void>();
+    private readonly dialogActions = new Map<number, DialogActionHandler>();
+    /** Resolved once the webview has started; dialogs sent earlier would be lost. */
+    private readonly ready: Promise<void>;
+    private markReady: () => void = () => undefined;
+    private readonly disposables: vscode.Disposable[] = [];
+
+    static show(services: Services): void {
+        if (this.current) {
+            this.current.panel.reveal();
+            return;
+        }
+        const iconTheme = locateIconTheme();
+        const roots = [vscode.Uri.joinPath(services.context.extensionUri, 'media')];
+        if (iconTheme) {
+            roots.push(iconTheme.extensionUri);
+        }
+        const panel = vscode.window.createWebviewPanel(this.viewType, 'Twin Pane', vscode.ViewColumn.Active, {
+            enableScripts: true,
+            retainContextWhenHidden: true,
+            localResourceRoots: roots,
+        });
+        this.current = new FileManagerPanel(panel, services, iconTheme, roots);
+    }
+
+    private constructor(
+        private readonly panel: vscode.WebviewPanel,
+        private readonly services: Services,
+        private iconTheme: IconThemeLocation | undefined,
+        roots: vscode.Uri[],
+    ) {
+        this.resourceRoots = roots;
+        this.ready = new Promise(resolve => (this.markReady = resolve));
+        this.paths = this.initialPaths();
+        panel.webview.html = this.html();
+        this.disposables.push(
+            panel.webview.onDidReceiveMessage((m: Inbound) => this.onMessage(m).catch(showError)),
+            panel.onDidChangeViewState(() => this.updateFocusContext()),
+            panel.onDidDispose(() => this.dispose()),
+            vscode.workspace.onDidChangeConfiguration(e => {
+                if (e.affectsConfiguration('workbench.iconTheme')) {
+                    this.reloadIcons().catch(showError);
+                }
+                if (e.affectsConfiguration('twinPane')) {
+                    this.postConfig();
+                }
+            }),
+            // Icon themes have light / high contrast variants
+            vscode.window.onDidChangeActiveColorTheme(() => this.reloadIcons().catch(showError)),
+        );
+        services.archives.passwordPrompt = this.askPassword;
+    }
+
+    private dispose(): void {
+        FileManagerPanel.current = undefined;
+        if (this.services.archives.passwordPrompt === this.askPassword) {
+            this.services.archives.passwordPrompt = undefined;
+        }
+        this.cancelDialogs();
+        void vscode.commands.executeCommand('setContext', FOCUS_CONTEXT, false);
+        this.disposables.forEach(d => d.dispose());
+    }
+
+    /** True while a dialog is open; keybinding commands are ignored then. */
+    get modal(): boolean {
+        return this.webviewModal || this.dialogs.size > 0;
+    }
+
+    // ------------------------------------------------------------------ state
+
+    private initialPaths(): vscode.Uri[] {
+        const saved = this.services.context.globalState.get<string[]>(PATHS_KEY);
+        const fallback = vscode.workspace.workspaceFolders?.[0]?.uri ?? vscode.Uri.file(os.homedir());
+        return [0, 1].map(i => (saved?.[i] ? vscode.Uri.parse(saved[i]) : fallback));
+    }
+
+    private savePaths(): void {
+        this.saveState(PATHS_KEY, () => this.paths.map(p => p.toString()));
+    }
+
+    /**
+     * Writes to globalState one at a time. VS Code echoes every write back and replaces the
+     * whole local state with it, so a write made while an earlier one is still in flight can
+     * be reverted by the stale echo. `value` is read when the write starts, so it is current.
+     */
+    private saveState(key: string, value: () => unknown): void {
+        const state = this.services.context.globalState;
+        FileManagerPanel.saving = FileManagerPanel.saving.then(() => state.update(key, value())).catch(() => undefined);
+    }
+
+    private updateFocusContext(): void {
+        void vscode.commands.executeCommand('setContext', FOCUS_CONTEXT, this.focused && this.panel.active);
+    }
+
+    private get active(): number {
+        return this.ui.active === 1 ? 1 : 0;
+    }
+
+    private post(message: unknown): void {
+        void this.panel.webview.postMessage(message);
+    }
+
+    private postConfig(): void {
+        this.post({ type: 'config', ...readViewSettings() });
+    }
+
+    private async loadIcons(): Promise<void> {
+        this.icons = await IconResolver.load(this.iconTheme, uri => this.panel.webview.asWebviewUri(uri));
+        this.post({ type: 'icons', ...this.icons.styles });
+    }
+
+    private async reloadIcons(): Promise<void> {
+        this.iconTheme = locateIconTheme();
+        const root = this.iconTheme?.extensionUri;
+        if (root && !this.resourceRoots.some(r => r.toString() === root.toString())) {
+            // May reload the webview; it then sends "ready" and gets everything again
+            this.resourceRoots.push(root);
+            this.panel.webview.options = { enableScripts: true, localResourceRoots: this.resourceRoots };
+        }
+        await this.loadIcons();
+        await this.refreshAll();
+    }
+
+    // ---------------------------------------------------------------- dialogs
+
+    /** Shows a dialog; `onAction` handles the buttons of status fields while it is open. */
+    private dialog(spec: DialogSpec, onAction?: DialogActionHandler): Promise<DialogResult | undefined> {
+        return this.openDialog(spec, onAction).result;
+    }
+
+    /** Like `dialog`, but the contents can be replaced while it is open. */
+    private openDialog(spec: DialogSpec, onAction?: DialogActionHandler): DialogHandle {
+        const id = ++this.dialogSeq;
+        const result = new Promise<DialogResult | undefined>(resolve => {
+            this.dialogs.set(id, resolve);
+            if (onAction) {
+                this.dialogActions.set(id, onAction);
+            }
+            this.panel.reveal(undefined, false);
+            this.post({ type: 'dialog', id, spec });
+        });
+        return {
+            result,
+            replace: next => {
+                if (!this.dialogs.has(id)) {
+                    return false;
+                }
+                this.post({ type: 'dialogReplace', id, spec: next });
+                return true;
+            },
+        };
+    }
+
+    private cancelDialogs(): void {
+        const pending = [...this.dialogs.values()];
+        this.dialogs.clear();
+        this.dialogActions.clear();
+        pending.forEach(resolve => resolve(undefined));
+    }
+
+    private async dialogAction(id: number, field: string, action: string): Promise<void> {
+        const handler = this.dialogActions.get(id);
+        await handler?.(field, action, f => {
+            if (this.dialogs.has(id)) {
+                this.post({ type: 'dialogUpdate', id, field: f });
+            }
+        });
+    }
+
+    private readonly askConflict = async (c: ConflictInfo): Promise<ConflictAnswer | undefined> => {
+        const describe = (s: vscode.FileStat, other: vscode.FileStat) =>
+            `${isDirStat(s) ? 'folder' : formatBytes(s.size)}, ${formatDate(s.mtime)}` +
+            (s.mtime > other.mtime ? '  (newer)' : '');
+        const r = await this.dialog({
+            title: 'Already exists',
+            fields: [
+                { kind: 'message', text: u.displayPath(c.dest), mono: true },
+                {
+                    kind: 'info',
+                    rows: [
+                        ['New', describe(c.srcStat, c.destStat)],
+                        ['Existing', describe(c.destStat, c.srcStat)],
+                    ],
+                },
+                { kind: 'checkbox', id: 'all', label: 'Apply to all remaining conflicts' },
+            ],
+            buttons: [
+                { id: 'overwrite', label: 'Overwrite', primary: true },
+                { id: 'skip', label: 'Skip' },
+                { id: 'rename', label: 'Rename' },
+                CANCEL,
+            ],
+        });
+        return r ? { action: r.button as ConflictAction, all: r.values.all === true } : undefined;
+    };
+
+    private readonly askPassword = async (file: vscode.Uri, wrong: boolean): Promise<string | undefined> => {
+        const r = await this.dialog({
+            title: 'Password required',
+            fields: [
+                { kind: 'message', text: u.displayPath(file), muted: true, mono: true },
+                ...(wrong ? [{ kind: 'message' as const, text: 'Wrong password, please try again.', error: true }] : []),
+                { kind: 'password', id: 'password', label: 'Password', required: true },
+            ],
+            buttons: [{ id: 'ok', label: 'OK', primary: true }, CANCEL],
+        });
+        return r ? String(r.values.password ?? '') : undefined;
+    };
+
+    /** Archive options shared by the "Add files to archive" and "Create archive" dialogs. */
+    private archiveOptionFields(
+        formats: ArchiveFormat[],
+        defaults: { compression: CompressionLevel; encryption: EncryptionMode; password?: string },
+        withVolumes: boolean,
+    ): DialogField[] {
+        // With a format dropdown the allowed options follow it; otherwise there is one format
+        const single = formats.length === 1 ? formats[0] : undefined;
+        const allowed = (pick: (f: ArchiveFormat) => string[]) =>
+            single ? undefined : { id: 'format', map: Object.fromEntries(formats.map(f => [f.id, pick(f)])) };
+        const fields: DialogField[] = [
+            {
+                kind: 'select',
+                id: 'compression',
+                label: 'Compression',
+                value: defaults.compression,
+                options: COMPRESSION_LEVELS.map(c => ({
+                    value: c,
+                    label: COMPRESSION_LABELS[c],
+                    disabled: single ? !single.capabilities.compression.includes(c) : undefined,
+                })),
+                allowed: allowed(f => f.capabilities.compression),
+            },
+            {
+                kind: 'select',
+                id: 'encryption',
+                label: 'Encryption',
+                value: defaults.encryption,
+                title: single?.capabilities.encryptionMethod,
+                options: ENCRYPTION_MODES.map(e => ({
+                    value: e,
+                    label: ENCRYPTION_LABELS[e],
+                    disabled: single ? !single.capabilities.encryption.includes(e) : undefined,
+                })),
+                allowed: allowed(f => f.capabilities.encryption),
+            },
+            {
+                kind: 'password',
+                id: 'password',
+                label: 'Password',
+                value: defaults.password,
+                required: true,
+                when: [{ id: 'encryption', notIn: ['none'] }],
+            },
+        ];
+        if (withVolumes) {
+            fields.push(
+                {
+                    kind: 'checkbox',
+                    id: 'split',
+                    label: 'Split to volumes',
+                    when: [{ id: 'format', in: formats.filter(f => f.capabilities.volumes).map(f => f.id) }],
+                },
+                {
+                    kind: 'text',
+                    id: 'volumeSize',
+                    label: 'Volume size (e.g. 100MB, 4.7GB, 65536 - plain numbers are bytes)',
+                    value: '100MB',
+                    required: true,
+                    mono: true,
+                    pattern: SIZE_PATTERN,
+                    when: [{ id: 'split', in: [true] }],
+                },
+            );
+        }
+        return fields;
+    }
+
+    /** Reads the archive options of a dialog, checking them against the format. */
+    private archiveSettings(format: ArchiveFormat, values: Record<string, string | boolean>): ArchiveWriteSettings {
+        const caps = format.capabilities;
+        const compression = caps.compression.includes(values.compression as CompressionLevel)
+            ? (values.compression as CompressionLevel)
+            : caps.compression.includes('normal')
+              ? 'normal'
+              : (caps.compression[0] ?? 'normal');
+        const encryption = caps.encryption.includes(values.encryption as EncryptionMode) ? (values.encryption as EncryptionMode) : 'none';
+        const password = encryption !== 'none' ? String(values.password ?? '') : undefined;
+        if (encryption !== 'none' && !password) {
+            throw new Error('Enter a password for the encryption.');
+        }
+        let volumeSize: number | undefined;
+        if (values.split === true && caps.volumes) {
+            volumeSize = parseSize(String(values.volumeSize ?? ''));
+            if (volumeSize === undefined) {
+                throw new Error(`"${values.volumeSize}" is not a valid size. Use e.g. 100MB, 4.7GB or a number of bytes.`);
+            }
+            if (volumeSize < MIN_VOLUME_SIZE) {
+                throw new Error(`The volume size must be at least ${formatBytes(MIN_VOLUME_SIZE)}.`);
+            }
+        }
+        return { compression, encryption, password, volumeSize };
+    }
+
+    // ------------------------------------------------------------ navigation
+
+    private async onMessage(m: Inbound): Promise<void> {
+        const pane = 'pane' in m && m.pane === 1 ? 1 : 0;
+        switch (m.type) {
+            case 'ready':
+                // Also sent again if the webview was reloaded
+                this.cancelDialogs();
+                this.webviewModal = false;
+                this.postConfig();
+                this.post({ type: 'viewState', panes: this.services.context.globalState.get<PaneView[]>(VIEWS_KEY) });
+                await this.loadIcons();
+                for (const i of [0, 1]) {
+                    if (!(await this.navigate(i, this.paths[i], {}, true))) {
+                        await this.navigate(i, vscode.Uri.file(os.homedir()));
+                    }
+                }
+                this.post({ type: 'setActive', pane: this.active });
+                this.markReady();
+                break;
+            case 'state':
+                this.ui = m.state;
+                break;
+            case 'viewState':
+                this.saveState(VIEWS_KEY, () => m.panes);
+                break;
+            case 'modal':
+                this.webviewModal = m.open;
+                break;
+            case 'focus':
+                this.focused = m.focused;
+                this.updateFocusContext();
+                break;
+            case 'activate':
+                await this.activate(pane, m.name);
+                break;
+            case 'openExternal':
+                await this.openFolderExternal(pane, m.name);
+                break;
+            case 'up':
+                await this.goUp(pane);
+                break;
+            case 'pickSource': {
+                const item = this.sourceItems[m.index];
+                if (item) {
+                    await this.navigate(pane, item.uri, { clearSelection: true });
+                }
+                break;
+            }
+            case 'command':
+                if (!this.modal) {
+                    await vscode.commands.executeCommand(`twinPane.${m.id}`);
+                }
+                break;
+            case 'dialogResult': {
+                const resolve = this.dialogs.get(m.id);
+                this.dialogs.delete(m.id);
+                this.dialogActions.delete(m.id);
+                resolve?.(m.result ?? undefined);
+                break;
+            }
+            case 'dialogAction':
+                await this.dialogAction(m.id, m.field, m.action);
+                break;
+        }
+    }
+
+    private async navigate(pane: number, uri: vscode.Uri, opts: NavOptions = {}, silent = false): Promise<boolean> {
+        let entries: Entry[];
+        try {
+            entries = await readEntries(uri);
+        } catch (e) {
+            if (!silent) {
+                showError(new Error(`Cannot read ${u.displayPath(uri)}: ${e instanceof Error ? e.message : e}`));
+            }
+            return false;
+        }
+        for (const e of entries) {
+            e.icon = this.icons.resolve(e.name, e.dir);
+        }
+        this.paths[pane] = uri;
+        this.listings[pane] = new Map(entries.map(e => [e.name, e]));
+        this.post({
+            type: 'listing',
+            pane,
+            path: u.displayDir(uri),
+            isRoot: !this.parentTarget(uri),
+            entries,
+            focus: opts.focus,
+            clearSelection: opts.clearSelection,
+        });
+        this.savePaths();
+        return true;
+    }
+
+    /**
+     * Reloads the pane. If its folder is gone (deleted or moved away, also by an operation
+     * in the other pane), the pane falls back to the nearest existing parent folder.
+     */
+    private async refresh(pane: number, opts: NavOptions = {}): Promise<boolean> {
+        const uri = this.paths[pane];
+        if (await this.navigate(pane, uri, opts, true)) {
+            return true;
+        }
+        if (!(await tryStat(uri))) {
+            for (let up = this.parentTarget(uri); up; up = this.parentTarget(up.uri)) {
+                if (await this.navigate(pane, up.uri, { focus: up.focus, clearSelection: true }, true)) {
+                    return true;
+                }
+            }
+        }
+        // Still there but not readable - report it
+        return this.navigate(pane, uri, opts);
+    }
+
+    /** Where ".." leads: the parent folder, or out of an archive into the folder containing it. */
+    private parentTarget(uri: vscode.Uri): { uri: vscode.Uri; focus: string } | undefined {
+        const parent = u.parentOf(uri);
+        if (parent) {
+            return { uri: parent, focus: u.basename(uri) };
+        }
+        const archive = parseArchiveUri(uri)?.file;
+        const archiveParent = archive && u.parentOf(archive);
+        return archive && archiveParent ? { uri: archiveParent, focus: u.basename(archive) } : undefined;
+    }
+
+    private async goUp(pane: number): Promise<void> {
+        const target = this.parentTarget(this.paths[pane]);
+        if (target) {
+            await this.navigate(pane, target.uri, { focus: target.focus, clearSelection: true });
+        }
+    }
+
+    /** Enter / double click: open folder, or open file with the system's default application. */
+    private async activate(pane: number, name: string): Promise<void> {
+        if (name === '..') {
+            return this.goUp(pane);
+        }
+        const entry = this.listings[pane].get(name);
+        if (!entry) {
+            return;
+        }
+        const uri = vscode.Uri.joinPath(this.paths[pane], name);
+        if (entry.dir) {
+            await this.navigate(pane, uri, { clearSelection: true });
+        } else if (uri.scheme === 'file') {
+            await vscode.env.openExternal(uri);
+        } else if (isArchiveUri(uri)) {
+            // Extract to a temporary folder, so the system's application can open it
+            const data = await readAny(uri, this.services.archives);
+            const dir = path.join(os.tmpdir(), 'twin-pane-open', crypto.randomBytes(6).toString('hex'));
+            await fsp.mkdir(dir, { recursive: true });
+            const file = path.join(dir, name);
+            await fsp.writeFile(file, data);
+            await vscode.env.openExternal(vscode.Uri.file(file));
+        } else {
+            await vscode.commands.executeCommand('vscode.open', uri, { preview: false });
+        }
+    }
+
+    /**
+     * Shift+Enter on a folder: open it in the system's file manager (File Explorer).
+     * On ".." it opens the current folder, as in Far Manager.
+     */
+    private async openFolderExternal(pane: number, name: string): Promise<void> {
+        let uri: vscode.Uri | undefined;
+        if (name === '..') {
+            uri = this.paths[pane];
+        } else if (this.listings[pane].get(name)?.dir) {
+            uri = vscode.Uri.joinPath(this.paths[pane], name);
+        }
+        // Folders inside archives or on remote sources have no place in the local file manager
+        if (uri?.scheme === 'file') {
+            await vscode.env.openExternal(uri);
+        }
+    }
+
+    // ----------------------------------------------------------- selection
+
+    private cursorName(pane: number): string | undefined {
+        const name = this.ui.panes[pane]?.cursor;
+        return name && name !== '..' && this.listings[pane].has(name) ? name : undefined;
+    }
+
+    private selectedNames(pane: number): string[] {
+        return (this.ui.panes[pane]?.selected ?? []).filter(n => n !== '..' && this.listings[pane].has(n));
+    }
+
+    /** Selected items, or the item under the cursor if nothing is selected. */
+    private targetNames(pane: number): string[] {
+        const selected = this.selectedNames(pane);
+        if (selected.length) {
+            return selected;
+        }
+        const cursor = this.cursorName(pane);
+        return cursor ? [cursor] : [];
+    }
+
+    private describe(names: string[]): string {
+        return names.length === 1 ? `"${names[0]}"` : `${names.length} items`;
+    }
+
+    // ------------------------------------------------------------- commands
+
+    /** F4 */
+    async edit(): Promise<void> {
+        const pane = this.active;
+        const name = this.cursorName(pane);
+        if (!name || this.listings[pane].get(name)?.dir) {
+            return;
+        }
+        const uri = vscode.Uri.joinPath(this.paths[pane], name);
+        if (isArchiveUri(uri)) {
+            // Asks for the password here; the editor would only show an error
+            await readAny(uri, this.services.archives);
+        }
+        await vscode.commands.executeCommand('vscode.open', uri, { preview: false });
+    }
+
+    /** Shift+F4: create an empty file (or open an existing one) in an editor tab. */
+    async createFile(): Promise<void> {
+        const pane = this.active;
+        const r = await this.dialog({
+            title: 'Create file',
+            fields: [
+                { kind: 'message', text: u.displayPath(this.paths[pane]), muted: true, mono: true },
+                { kind: 'text', id: 'name', label: 'File name', required: true, mono: true },
+            ],
+            buttons: [{ id: 'ok', label: 'Create', primary: true }, CANCEL],
+        });
+        const name = String(r?.values.name ?? '').trim();
+        if (!name) {
+            return;
+        }
+        const target = u.parseUserPath(name, this.paths[pane]);
+        const existing = await tryStat(target);
+        if (existing && isDirStat(existing)) {
+            throw new Error(`"${u.displayPath(target)}" is a folder.`);
+        }
+        try {
+            if (!existing) {
+                const archives = this.services.archives;
+                await archives.batch(async () => {
+                    const parent = u.parentOf(target);
+                    if (parent) {
+                        await createDirectoryAny(parent, archives);
+                    }
+                    await writeFileAny(target, new Uint8Array(), archives);
+                });
+            }
+        } finally {
+            await this.refresh(pane, { focus: name.split(/[\\/]/)[0] });
+            await this.refresh(1 - pane);
+        }
+        await vscode.commands.executeCommand('vscode.open', target, { preview: false });
+    }
+
+    /** F5 / F6 */
+    async copyOrMove(kind: 'copy' | 'move'): Promise<void> {
+        const src = this.active;
+        const dst = 1 - src;
+        const names = this.targetNames(src);
+        if (!names.length) {
+            return;
+        }
+        const verb = kind === 'copy' ? 'Copy' : 'Move';
+        const archives = this.services.archives;
+        const dstArchive = parseArchiveUri(this.paths[dst]);
+        let target: vscode.Uri;
+        let intoDir = true;
+        let exists = true;
+        let strategy: ConflictStrategy;
+        let targets: { file: vscode.Uri; settings: ArchiveWriteSettings }[] = [];
+
+        if (dstArchive) {
+            // Into the archive shown in the other pane
+            const info = await archives.open(dstArchive.file);
+            if (!info.format.write) {
+                throw new Error(readOnlyMessage(info.format));
+            }
+            const r = await this.dialog({
+                title: 'Add files to archive',
+                fields: [
+                    { kind: 'message', text: `${verb} ${this.describe(names)}`, muted: true },
+                    { kind: 'text', id: 'target', label: 'To', value: u.displayDir(this.paths[dst]), readonly: true, mono: true },
+                    {
+                        kind: 'group',
+                        label: 'Archive options',
+                        fields: this.archiveOptionFields(
+                            [info.format],
+                            { compression: 'normal', encryption: info.encrypted ? 'files' : 'none', password: info.password },
+                            false,
+                        ),
+                    },
+                    {
+                        kind: 'group',
+                        label: 'Options',
+                        fields: [
+                            { kind: 'select', id: 'conflict', label: 'Already existing files', value: 'ask', options: CONFLICT_OPTIONS },
+                            FILTER_FIELD,
+                        ],
+                    },
+                ],
+                buttons: [{ id: 'ok', label: kind === 'copy' ? 'Add' : 'Move', primary: true }, CANCEL],
+            });
+            if (!r) {
+                return;
+            }
+            const settings = this.archiveSettings(info.format, r.values);
+            if (info.encrypted && settings.password && info.password === undefined) {
+                // Spares the separate password prompt if it is the archive's password
+                await archives.tryPassword(dstArchive.file, settings.password);
+            }
+            strategy = (r.values.conflict as ConflictStrategy) || 'ask';
+            target = this.paths[dst];
+            targets = [{ file: dstArchive.file, settings }];
+        } else {
+            const r = await this.dialog({
+                title: `${verb} ${this.describe(names)}`,
+                fields: [
+                    { kind: 'text', id: 'target', label: 'To', value: u.displayPath(this.paths[dst]), required: true, mono: true },
+                    {
+                        kind: 'group',
+                        label: 'Options',
+                        fields: [
+                            { kind: 'select', id: 'conflict', label: 'Already existing files', value: 'ask', options: CONFLICT_OPTIONS },
+                            FILTER_FIELD,
+                        ],
+                    },
+                ],
+                buttons: [{ id: 'ok', label: verb, primary: true }, CANCEL],
+            });
+            const input = String(r?.values.target ?? '').trim();
+            if (!r || !input) {
+                return;
+            }
+            strategy = (r.values.conflict as ConflictStrategy) || 'ask';
+            ({ target, intoDir, exists } = await this.resolveTarget(input, src, names.length));
+        }
+
+        const sources = names.map(n => vscode.Uri.joinPath(this.paths[src], n));
+        try {
+            await vscode.window.withProgress(
+                { location: vscode.ProgressLocation.Notification, title: `${verb === 'Copy' ? 'Copying' : 'Moving'}`, cancellable: true },
+                (progress, token) =>
+                    archives.batch(
+                        async () => {
+                            if (intoDir && !exists) {
+                                await createDirectoryAny(target, archives);
+                            }
+                            return transfer(kind, sources, target, intoDir, { strategy, ask: this.askConflict, archives }, progress, token);
+                        },
+                        { targets, progress },
+                    ),
+            );
+        } finally {
+            await this.refreshAfterTransfer(src, names, target, intoDir);
+        }
+    }
+
+    /**
+     * Target rules shared by copy, move and link: an existing folder receives the items under
+     * their own names; otherwise several items, or input ending with / or \, mean a folder to
+     * create, and a single item gets exactly the typed name.
+     */
+    private async resolveTarget(
+        input: string,
+        src: number,
+        count: number,
+    ): Promise<{ target: vscode.Uri; intoDir: boolean; exists: boolean }> {
+        const target = u.parseUserPath(input, this.paths[src]);
+        const stat = await tryStat(target);
+        const intoDir = stat ? isDirStat(stat) : count > 1 || /[\\/]$/.test(input);
+        return { target, intoDir, exists: !!stat };
+    }
+
+    /** Refreshes both panes and puts the cursor of the destination pane on the new item. */
+    private async refreshAfterTransfer(src: number, names: string[], target: vscode.Uri, intoDir: boolean): Promise<void> {
+        const dst = 1 - src;
+        const destDir = intoDir ? target : u.parentOf(target);
+        const destName = intoDir ? names[0] : u.basename(target);
+        await this.refresh(src, { clearSelection: true });
+        await this.refresh(dst, { focus: destDir && u.isSame(destDir, this.paths[dst]) ? destName : undefined });
+    }
+
+    /** Alt+F6 */
+    async link(): Promise<void> {
+        const src = this.active;
+        const names = this.targetNames(src);
+        if (!names.length) {
+            return;
+        }
+        if (this.paths[src].scheme !== 'file') {
+            throw new Error('Links can only be created on the local file system.');
+        }
+        const isDir = (n: string) => !!this.listings[src].get(n)?.dir;
+        const defaultType: LinkType = names.some(n => !isDir(n)) ? 'hardlink' : 'junction';
+        const r = await this.dialog({
+            title: `Create link${names.length > 1 ? 's' : ''} to ${this.describe(names)}`,
+            fields: [
+                { kind: 'text', id: 'target', label: 'To', value: u.displayPath(this.paths[1 - src]), required: true, mono: true },
+                {
+                    kind: 'group',
+                    label: 'Options',
+                    fields: [
+                        {
+                            kind: 'select',
+                            id: 'type',
+                            label: 'Link type',
+                            value: defaultType,
+                            options: (['hardlink', 'junction', 'symlink'] as LinkType[]).map(t => ({
+                                value: t,
+                                label: LINK_TYPE_LABELS[t],
+                            })),
+                        },
+                        FILTER_FIELD,
+                    ],
+                },
+            ],
+            buttons: [{ id: 'ok', label: 'Create', primary: true }, CANCEL],
+        });
+        const input = String(r?.values.target ?? '').trim();
+        if (!r || !input) {
+            return;
+        }
+        const type = (r.values.type as LinkType) || defaultType;
+        // Check all items before creating anything
+        const wrong = names.find(n => linkTypeProblem(type, isDir(n)));
+        if (wrong) {
+            throw new Error(`"${wrong}": ${linkTypeProblem(type, isDir(wrong))}`);
+        }
+        const { target, intoDir, exists } = await this.resolveTarget(input, src, names.length);
+        const sources = names.map(n => vscode.Uri.joinPath(this.paths[src], n));
+        try {
+            if (intoDir && !exists) {
+                await vscode.workspace.fs.createDirectory(target);
+            }
+            await vscode.window.withProgress(
+                { location: vscode.ProgressLocation.Notification, title: 'Creating links', cancellable: true },
+                (progress, token) => createLinks(type, sources, target, intoDir, this.askConflict, progress, token),
+            );
+        } finally {
+            await this.refreshAfterTransfer(src, names, target, intoDir);
+        }
+    }
+
+    /** Shift+F6 */
+    async rename(): Promise<void> {
+        const pane = this.active;
+        const name = this.cursorName(pane);
+        if (!name) {
+            return;
+        }
+        const dot = name.lastIndexOf('.');
+        const r = await this.dialog({
+            title: `Rename "${name}"`,
+            fields: [
+                {
+                    kind: 'text',
+                    id: 'name',
+                    label: 'New name',
+                    value: name,
+                    select: [0, dot > 0 ? dot : name.length],
+                    required: true,
+                    mono: true,
+                },
+            ],
+            buttons: [{ id: 'ok', label: 'Rename', primary: true }, CANCEL],
+        });
+        const newName = String(r?.values.name ?? '').trim();
+        if (!newName || newName === name) {
+            return;
+        }
+        const src = vscode.Uri.joinPath(this.paths[pane], name);
+        const dest = u.parseUserPath(newName, this.paths[pane]);
+        const archives = this.services.archives;
+        try {
+            await vscode.window.withProgress(
+                { location: vscode.ProgressLocation.Notification, title: 'Renaming', cancellable: true },
+                (progress, token) =>
+                    archives.batch(
+                        () => transfer('move', [src], dest, false, { strategy: 'ask', ask: this.askConflict, archives }, progress, token),
+                        { progress },
+                    ),
+            );
+        } finally {
+            await this.refresh(pane, { focus: u.basename(dest) });
+            await this.refresh(1 - pane);
+        }
+    }
+
+    /** F7 */
+    async mkdir(): Promise<void> {
+        const pane = this.active;
+        const r = await this.dialog({
+            title: 'Create folder',
+            fields: [
+                { kind: 'message', text: u.displayPath(this.paths[pane]), muted: true, mono: true },
+                { kind: 'text', id: 'name', label: 'Folder name (use / or \\ for nested folders)', required: true, mono: true },
+            ],
+            buttons: [{ id: 'ok', label: 'Create', primary: true }, CANCEL],
+        });
+        const name = String(r?.values.name ?? '').trim();
+        if (!name) {
+            return;
+        }
+        const target = u.parseUserPath(name, this.paths[pane]);
+        const archives = this.services.archives;
+        try {
+            await archives.batch(() => createDirectoryAny(target, archives));
+        } finally {
+            await this.refresh(pane, { focus: name.split(/[\\/]/)[0] });
+            await this.refresh(1 - pane);
+        }
+    }
+
+    /** F8 / Del, Shift+F8 / Shift+Del */
+    async delete(permanently: boolean): Promise<void> {
+        const pane = this.active;
+        const names = this.targetNames(pane);
+        if (!names.length) {
+            return;
+        }
+        const useTrash = !permanently && this.paths[pane].scheme === 'file';
+        const inArchive = isArchiveUri(this.paths[pane]);
+        const shown = names.slice(0, 8);
+        const r = await this.dialog({
+            title: useTrash ? 'Move to Recycle Bin' : inArchive ? 'Delete from archive' : 'Delete permanently',
+            fields: [
+                { kind: 'message', text: `Delete ${this.describe(names)}${inArchive ? ' from the archive' : ''}?` },
+                ...(names.length > 1
+                    ? [
+                          {
+                              kind: 'message' as const,
+                              text: shown.join('\n') + (names.length > shown.length ? `\n... and ${names.length - shown.length} more` : ''),
+                              mono: true,
+                              muted: true,
+                          },
+                      ]
+                    : []),
+                {
+                    kind: 'message',
+                    text: useTrash ? 'Items will be moved to the Recycle Bin / Trash.' : 'This cannot be undone.',
+                    muted: true,
+                },
+            ],
+            buttons: [{ id: 'ok', label: useTrash ? 'Move to Trash' : 'Delete', primary: true, danger: !useTrash }, CANCEL],
+        });
+        if (!r) {
+            return;
+        }
+        const uris = names.map(n => vscode.Uri.joinPath(this.paths[pane], n));
+        const archives = this.services.archives;
+        try {
+            await vscode.window.withProgress(
+                { location: vscode.ProgressLocation.Notification, title: 'Deleting', cancellable: true },
+                (progress, token) => archives.batch(() => deleteItems(uris, useTrash, progress, token, archives), { progress }),
+            );
+        } finally {
+            // The webview keeps the cursor near its old position when the item is gone
+            await this.refresh(pane, { clearSelection: true });
+            await this.refresh(1 - pane);
+        }
+    }
+
+    /** Alt+F1 */
+    async showSources(): Promise<void> {
+        const pane = this.active;
+        const groups = await this.services.sources.getGroups();
+        this.sourceItems = groups.flatMap(g => g.items);
+        const items = groups.flatMap(g =>
+            g.items.map(i => ({ group: g.label, label: i.label, description: i.description ?? '' })),
+        );
+        // Highlight the source the pane is currently in (longest matching prefix)
+        const here = parseArchiveUri(this.paths[pane])?.file ?? this.paths[pane];
+        let current = -1;
+        let best = -1;
+        this.sourceItems.forEach((item, i) => {
+            if (u.isSame(item.uri, here) || u.isInside(here, item.uri)) {
+                const len = item.uri.path.length;
+                if (len > best) {
+                    best = len;
+                    current = i;
+                }
+            }
+        });
+        this.post({ type: 'showSources', pane, items, current });
+    }
+
+    /** Alt+F7 */
+    async search(): Promise<void> {
+        const pane = this.active;
+        const root = this.paths[pane];
+        const last = this.lastSearch;
+        const r = await this.dialog({
+            title: 'Find files',
+            fields: [
+                { kind: 'text', id: 'mask', label: 'File mask(s), separated by ; or ,', value: last.mask, mono: true },
+                { kind: 'text', id: 'text', label: 'Containing text', value: last.text, mono: true },
+                {
+                    kind: 'group',
+                    label: 'Options',
+                    fields: [
+                        { kind: 'checkbox', id: 'caseSensitive', label: 'Case sensitive', value: last.caseSensitive },
+                        {
+                            kind: 'select',
+                            id: 'location',
+                            label: 'Location',
+                            value: last.location,
+                            options: [
+                                { value: 'subfolders', label: 'Current folder and subfolders' },
+                                { value: 'current', label: 'Current folder only' },
+                                { value: 'selected', label: 'Selected files only' },
+                            ],
+                        },
+                        FILTER_FIELD,
+                    ],
+                },
+            ],
+            buttons: [{ id: 'ok', label: 'Find', primary: true }, CANCEL],
+        });
+        if (!r) {
+            return;
+        }
+        this.lastSearch = {
+            mask: String(r.values.mask ?? ''),
+            text: String(r.values.text ?? ''),
+            caseSensitive: r.values.caseSensitive === true,
+            location: (r.values.location as SearchLocation) || 'subfolders',
+        };
+        let scope: SearchScope = { items: [], dirs: [root], recursive: this.lastSearch.location !== 'current' };
+        if (this.lastSearch.location === 'selected') {
+            const items = this.targetNames(pane).map(n => ({
+                uri: vscode.Uri.joinPath(root, n),
+                dir: !!this.listings[pane].get(n)?.dir,
+            }));
+            scope = { items, dirs: items.filter(i => i.dir).map(i => i.uri), recursive: true };
+        }
+        const picked = await searchFiles(root, scope, this.lastSearch);
+        if (picked) {
+            const parent = u.parentOf(picked);
+            if (parent) {
+                await this.navigate(pane, parent, { focus: u.basename(picked), clearSelection: true });
+            }
+        }
+        // The results QuickPick took the focus
+        this.panel.reveal(undefined, false);
+    }
+
+    /** Ctrl+PageDown */
+    async enterArchive(): Promise<void> {
+        const pane = this.active;
+        const name = this.ui.panes[pane]?.cursor;
+        if (!name) {
+            return;
+        }
+        const entry = this.listings[pane].get(name);
+        if (name === '..' || entry?.dir) {
+            return this.activate(pane, name);
+        }
+        const file = vscode.Uri.joinPath(this.paths[pane], name);
+        if (!this.services.archives.formats.find(file)) {
+            void vscode.window.showInformationMessage(`"${name}" is not a supported archive.`);
+            return;
+        }
+        // Reads the file list; asks for the password first if the list itself is encrypted
+        await this.services.archives.open(file);
+        await this.navigate(pane, archiveUri(file), { clearSelection: true });
+    }
+
+    /** Shift+F1: pack the selected items into a new (or existing) archive. */
+    async createArchive(): Promise<void> {
+        const pane = this.active;
+        const names = this.targetNames(pane);
+        if (!names.length) {
+            return;
+        }
+        // Picks up a program installed since the last check
+        await Promise.all(TOOL_IDS.map(id => this.services.tools.resolve(id)));
+        // Formats that need a missing program are listed, but disabled
+        const formats = this.services.archives.formats.creatable();
+        const unavailable = formats.filter(f => !f.write);
+        if (formats.length === unavailable.length) {
+            return;
+        }
+        const here = this.paths[pane];
+        const inArchive = parseArchiveUri(here);
+        // Archives are created on the local file system: next to the archive we are in, if any
+        const base = inArchive ? (u.parentOf(inArchive.file) ?? inArchive.file) : here;
+        let stem = names[0];
+        if (names.length > 1) {
+            const folder = inArchive && inArchive.path === '/' ? path.parse(inArchive.file.fsPath).name : u.basename(here);
+            stem = folder.replace(/[:\\/]/g, '') || 'archive';
+        }
+        const format = formats.find(f => f.write)!;
+        const name = stem + format.extension;
+        const r = await this.dialog({
+            title: 'Create archive',
+            fields: [
+                { kind: 'message', text: `Pack ${this.describe(names)}`, muted: true },
+                {
+                    kind: 'text',
+                    id: 'name',
+                    label: 'Archive name',
+                    value: name,
+                    select: [0, stem.length],
+                    required: true,
+                    mono: true,
+                    extensionFrom: { id: 'format', map: Object.fromEntries(formats.map(f => [f.id, f.extension])) },
+                },
+                {
+                    kind: 'select',
+                    id: 'format',
+                    label: 'Format',
+                    value: format.id,
+                    options: formats.map(f => ({
+                        value: f.id,
+                        label: f.write ? f.label : `${f.label} (not available)`,
+                        disabled: !f.write,
+                    })),
+                    info: unavailable.length ? unavailable.map(f => f.writeUnavailable).join('\n\n') : undefined,
+                },
+                {
+                    kind: 'group',
+                    label: 'Options',
+                    fields: [
+                        ...this.archiveOptionFields(formats, { compression: 'normal', encryption: 'none' }, true),
+                        FILTER_FIELD,
+                    ],
+                },
+            ],
+            buttons: [{ id: 'ok', label: 'Create', primary: true }, CANCEL],
+        });
+        const input = String(r?.values.name ?? '').trim();
+        if (!r || !input) {
+            return;
+        }
+        const chosen = formats.find(f => f.id === r.values.format) ?? format;
+        if (!chosen.write) {
+            throw new Error(readOnlyMessage(chosen));
+        }
+        const settings = this.archiveSettings(chosen, r.values);
+        const file = u.parseUserPath(input, base);
+        if (file.scheme !== 'file') {
+            throw new Error('Archives can only be created on the local file system.');
+        }
+
+        const archives = this.services.archives;
+        let strategy: ConflictStrategy = 'ask';
+        const existing = await tryStat(file);
+        if (existing && isDirStat(existing)) {
+            throw new Error(`"${u.displayPath(file)}" is a folder.`);
+        }
+        if (existing) {
+            const known = archives.formats.find(file);
+            const choice = await this.dialog({
+                title: 'Archive already exists',
+                fields: [
+                    { kind: 'message', text: u.displayPath(file), mono: true },
+                    { kind: 'info', rows: [['Existing', `${formatBytes(existing.size)}, ${formatDate(existing.mtime)}`]] },
+                ],
+                buttons: [
+                    ...(known?.write ? [{ id: 'add', label: 'Add to it', primary: true }] : []),
+                    { id: 'replace', label: 'Replace', primary: !known?.write, danger: true },
+                    CANCEL,
+                ],
+            });
+            if (!choice) {
+                return;
+            }
+            if (choice.button === 'add') {
+                await archives.open(file);
+            } else {
+                archives.create(file, chosen);
+                strategy = 'overwrite';
+            }
+        } else {
+            archives.create(file, chosen);
+        }
+
+        const sources = names.map(n => vscode.Uri.joinPath(here, n));
+        try {
+            await vscode.window.withProgress(
+                { location: vscode.ProgressLocation.Notification, title: 'Creating archive', cancellable: true },
+                (progress, token) =>
+                    archives.batch(
+                        () =>
+                            transfer('copy', sources, archiveUri(file), true, { strategy, ask: this.askConflict, archives }, progress, token),
+                        { targets: [{ file, settings }], progress },
+                    ),
+            );
+        } finally {
+            const dir = u.parentOf(file);
+            for (const i of [pane, 1 - pane]) {
+                await this.refresh(i, { focus: dir && u.isSame(dir, this.paths[i]) ? u.basename(file) : undefined });
+            }
+        }
+    }
+
+    /**
+     * F9: view options and settings that VS Code's settings editor cannot show, such as the
+     * state of external programs. View options are saved with OK; program changes apply at once.
+     */
+    async settings(): Promise<void> {
+        await this.ready;
+        const tools = this.services.tools;
+        const statuses = await tools.checkAll(true);
+        const view = readViewSettings();
+        const r = await this.dialog(
+            {
+                title: 'Twin Pane settings',
+                wide: true,
+                fields: [
+                    {
+                        kind: 'tabs',
+                        tabs: [
+                            {
+                                id: 'view',
+                                label: 'View',
+                                fields: [
+                                    {
+                                        kind: 'select',
+                                        id: 'dateFormat',
+                                        label: 'Modified date format',
+                                        value: view.dateFormat,
+                                        options: DATE_FORMAT_OPTIONS,
+                                    },
+                                    {
+                                        kind: 'select',
+                                        id: 'showExt',
+                                        label: 'File extensions',
+                                        value: view.showExt ? 'column' : 'name',
+                                        options: [
+                                            { value: 'name', label: 'Show with file name' },
+                                            { value: 'column', label: 'Show as separate column' },
+                                        ],
+                                        info: 'The separate column is shown in the detailed view only.',
+                                    },
+                                    {
+                                        kind: 'select',
+                                        id: 'showHidden',
+                                        label: 'Hidden files',
+                                        value: view.showHidden ? 'show' : 'hide',
+                                        options: [
+                                            { value: 'show', label: 'Show' },
+                                            { value: 'hide', label: 'Hide' },
+                                        ],
+                                        info:
+                                            process.platform === 'win32'
+                                                ? 'Files and folders whose names start with a dot, or with the hidden or system attribute.'
+                                                : 'Files and folders whose names start with a dot.',
+                                    },
+                                ],
+                            },
+                            {
+                                id: 'integrations',
+                                label: 'Integrations',
+                                fields: [
+                                    {
+                                        kind: 'message',
+                                        muted: true,
+                                        text:
+                                            'Programs used for archive formats other than ZIP and TAR. Without a selected file, ' +
+                                            'they are searched in the folders of the PATH environment variable. The selection ' +
+                                            'applies to this computer only.',
+                                    },
+                                    ...statuses.map(s => this.toolField(s)),
+                                ],
+                            },
+                        ],
+                    },
+                ],
+                buttons: [{ id: 'ok', label: 'OK', primary: true }, CANCEL],
+            },
+            async (field, action, update) => {
+                const id = field as ToolId;
+                if (!(id in TOOLS)) {
+                    return;
+                }
+                if (action === 'browse') {
+                    const current = tools.current(id)?.path;
+                    const picked = await vscode.window.showOpenDialog({
+                        title: `Select ${TOOLS[id].expected}`,
+                        openLabel: 'Select',
+                        canSelectMany: false,
+                        defaultUri: current ? vscode.Uri.file(path.dirname(current)) : undefined,
+                        filters: process.platform === 'win32' ? { Programs: ['exe'], 'All files': ['*'] } : undefined,
+                    });
+                    if (!picked?.[0]) {
+                        return;
+                    }
+                    update(this.toolField(tools.current(id)!, true));
+                    await tools.configure(id, picked[0].fsPath);
+                } else if (action === 'reset') {
+                    update(this.toolField(tools.current(id)!, true));
+                    await tools.configure(id, undefined);
+                } else if (action === 'recheck') {
+                    update(this.toolField(tools.current(id)!, true));
+                    await tools.check(id, true);
+                }
+                // The text of one program can depend on the other (RAR falls back to 7-Zip)
+                for (const s of await tools.checkAll()) {
+                    update(this.toolField(s));
+                }
+            },
+        );
+        if (!r) {
+            return;
+        }
+        const chosen: ViewSettings = {
+            dateFormat: DATE_FORMAT_OPTIONS.some(o => o.value === r.values.dateFormat)
+                ? (r.values.dateFormat as DateFormat)
+                : view.dateFormat,
+            showExt: r.values.showExt === 'column',
+            showHidden: r.values.showHidden !== 'hide',
+        };
+        const changed = Object.fromEntries(
+            (Object.keys(chosen) as (keyof ViewSettings)[]).filter(k => chosen[k] !== view[k]).map(k => [k, chosen[k]]),
+        );
+        // The configuration change event sends the new settings to the webview
+        await writeViewSettings(changed);
+    }
+
+    /** Status line of an external program in the settings dialog. */
+    private toolField(s: ToolStatus, busy = false): StatusField {
+        const def = TOOLS[s.id];
+        const tools = this.services.tools;
+        const uses: Record<ToolId, string> = {
+            sevenZip: 'Used for 7Z archives, for reading RAR archives if WinRAR is not available, and for reading TAR.BZ2, TAR.XZ, ISO, CAB, WIM and more.',
+            rar: 'Used to create and change RAR archives, and to read them.',
+        };
+        let note = s.note;
+        if (s.id === 'rar' && s.state !== 'found') {
+            note = tools.available('sevenZip')
+                ? 'RAR archives are opened with 7-Zip in the meantime, but they cannot be changed or created.'
+                : 'Without WinRAR or 7-Zip, RAR archives cannot be opened.';
+        }
+        const actions: NonNullable<StatusField['actions']> = [
+            { id: 'browse', label: 'Select...', title: `Select ${def.expected}` },
+        ];
+        if (s.configured) {
+            actions.push({ id: 'reset', label: 'Use PATH', title: 'Forget the selected file and search PATH again' });
+        } else if (s.state !== 'found') {
+            actions.push({ id: 'recheck', label: 'Check again', title: 'Search PATH again, e.g. after installing the program' });
+        }
+        return {
+            kind: 'status',
+            id: s.id,
+            label: def.name,
+            description: uses[s.id],
+            state: busy ? 'busy' : s.state === 'found' ? 'ok' : 'error',
+            text: busy ? 'Checking...' : s.message,
+            detail: s.path,
+            note: busy ? undefined : note,
+            actions,
+        };
+    }
+
+    /** Ctrl+A: attributes and times of the selected items, or of the item under the cursor. */
+    async attributes(): Promise<void> {
+        const pane = this.active;
+        const folder = this.paths[pane];
+        const names = this.targetNames(pane);
+        if (!names.length) {
+            return;
+        }
+        if (folder.scheme !== 'file') {
+            void vscode.window.showInformationMessage('Attributes can only be shown for local files and folders.');
+            return;
+        }
+        const provider = attributeProvider();
+        const paths = names.map(n => vscode.Uri.joinPath(folder, n).fsPath);
+
+        // The dialog opens at once with the layout known from the listing; the values follow
+        const listed = names.map(n => this.listings[pane].get(n));
+        const dirs = listed.filter(e => e?.dir).length;
+        const files = names.length - dirs;
+        const what =
+            names.length === 1
+                ? `"${names[0]}"`
+                : [files && `${files} file${files > 1 ? 's' : ''}`, dirs && `${dirs} folder${dirs > 1 ? 's' : ''}`]
+                      .filter(Boolean)
+                      .join(', ');
+
+        // One value if all items agree, otherwise "mixed"
+        const common = <T>(values: T[]): T | 'mixed' => (values.every(v => v === values[0]) ? values[0] : 'mixed');
+        const timeText = (i: ItemProps, id: TimeId) => {
+            const ms = i.times[id];
+            return ms === undefined ? '' : formatDate(ms);
+        };
+        let attrValues = new Map<AttrId, boolean | 'mixed'>();
+        let timeValues = new Map<TimeId, string>();
+
+        /** Without `all` the dialog is in its loading state. */
+        const spec = (all?: ItemProps[]): DialogSpec => {
+            const fields: DialogField[] = [{ kind: 'message', text: what, mono: names.length === 1 }];
+            const failed = all?.filter(i => i.error) ?? [];
+            if (failed.length) {
+                fields.push({
+                    kind: 'message',
+                    error: true,
+                    text: `${failed.length} item(s) could not be read and stay unchanged: ${failed[0].error}`,
+                });
+            }
+            if (provider.attributes.length) {
+                fields.push({
+                    kind: 'group',
+                    label: 'Attributes',
+                    columns: 2,
+                    fields: provider.attributes.map(a => ({
+                        kind: 'checkbox' as const,
+                        id: `attr.${a.id}`,
+                        label: a.label,
+                        value: attrValues.get(a.id),
+                        disabled: !a.editable,
+                        title: a.title,
+                    })),
+                });
+            }
+            fields.push({
+                kind: 'group',
+                label: 'Times (YYYY-MM-DD HH:mm:ss, local time)',
+                fields: provider.times.map(t => {
+                    const v = timeValues.get(t.id);
+                    return {
+                        kind: 'text' as const,
+                        id: `time.${t.id}`,
+                        label: t.label,
+                        inline: true,
+                        mono: true,
+                        value: v === undefined || v === 'mixed' ? '' : v,
+                        placeholder: v === 'mixed' ? 'Different values' : !all || t.editable ? '' : 'Unknown',
+                        readonly: !t.editable,
+                        title: t.title,
+                        pattern: t.editable ? DATE_PATTERN : undefined,
+                        select: 'end' as const,
+                    };
+                }),
+            });
+            if (dirs) {
+                fields.push({
+                    kind: 'checkbox',
+                    id: 'recursive',
+                    label: 'Include subfolders',
+                    title: 'Apply the changes also to all files and folders inside the selected folders',
+                });
+            }
+            return {
+                title: 'Attributes',
+                loading: all ? undefined : 'Loading...',
+                fields,
+                buttons: [{ id: 'ok', label: 'OK', primary: true }, CANCEL],
+            };
+        };
+
+        const handle = this.openDialog(spec());
+        let items: ItemProps[] = [];
+        // Not awaited: the dialog can be cancelled while the attributes are read
+        void provider.read(paths).then(
+            all => {
+                items = all.filter(i => !i.error);
+                if (!items.length) {
+                    handle.replace(this.attributesError(what, names.length === 1, all[0]?.error ?? 'unknown error'));
+                    return;
+                }
+                attrValues = new Map(provider.attributes.map(a => [a.id, common(items.map(i => i.attrs[a.id] === true))]));
+                timeValues = new Map(provider.times.map(t => [t.id, common(items.map(i => timeText(i, t.id)))]));
+                handle.replace(spec(all));
+            },
+            e => handle.replace(this.attributesError(what, names.length === 1, e instanceof Error ? e.message : String(e))),
+        );
+        const r = await handle.result;
+        if (!r || !items.length) {
+            return;
+        }
+
+        // Only what the user changed is applied, also inside subfolders
+        const change: PropsChange = { attrs: {}, times: {}, recursive: r.values.recursive === true };
+        for (const a of provider.attributes) {
+            const v = r.values[`attr.${a.id}`];
+            if (a.editable && typeof v === 'boolean' && v !== attrValues.get(a.id)) {
+                change.attrs[a.id as AttrId] = v;
+            }
+        }
+        for (const t of provider.times) {
+            const before = timeValues.get(t.id)!;
+            const text = String(r.values[`time.${t.id}`] ?? '').trim();
+            if (!t.editable || !text || text === before) {
+                continue;
+            }
+            const ms = parseDate(text);
+            if (ms === undefined) {
+                throw new Error(`"${text}" is not a valid date and time (${t.label.toLowerCase()}).`);
+            }
+            change.times[t.id] = ms;
+        }
+        if (!Object.keys(change.attrs).length && !Object.keys(change.times).length) {
+            return;
+        }
+
+        try {
+            const result = await vscode.window.withProgress(
+                { location: vscode.ProgressLocation.Notification, title: 'Changing attributes', cancellable: true },
+                (_, token) =>
+                    provider.write(
+                        items.map(i => i.path),
+                        change,
+                        token,
+                    ),
+            );
+            if (result.errors.length) {
+                const more = result.errors.length > 1 ? ` (and ${result.errors.length - 1} more)` : '';
+                void vscode.window.showWarningMessage(
+                    `${result.errors.length} item(s) could not be changed: ${result.errors[0]}${more}`,
+                );
+            }
+        } catch (e) {
+            if (!(e instanceof vscode.CancellationError)) {
+                throw e;
+            }
+        } finally {
+            // Hidden items may appear or disappear, the modification time may change
+            await this.refresh(pane);
+            await this.refresh(1 - pane);
+        }
+    }
+
+    /** Replaces the attributes dialog when nothing could be read. */
+    private attributesError(what: string, mono: boolean, error: string): DialogSpec {
+        return {
+            title: 'Attributes',
+            fields: [
+                { kind: 'message', text: what, mono },
+                { kind: 'message', error: true, text: `Cannot read the attributes: ${error}` },
+            ],
+            buttons: [{ id: 'cancel', label: 'Close', primary: true }],
+        };
+    }
+
+    /** Ctrl+Up, Ctrl+PageUp: go to the containing folder, or show the drive list at a root. */
+    up(): Promise<void> {
+        const pane = this.active;
+        return this.parentTarget(this.paths[pane]) ? this.goUp(pane) : this.showSources();
+    }
+
+    /** Ctrl+1 / Ctrl+2 */
+    setView(view: PaneView['view']): void {
+        this.post({ type: 'setView', view });
+    }
+
+    /** Ctrl+R */
+    async refreshAll(): Promise<void> {
+        await this.refresh(0);
+        await this.refresh(1);
+    }
+
+    // ------------------------------------------------------------------ html
+
+    private html(): string {
+        const webview = this.panel.webview;
+        const media = (f: string) => webview.asWebviewUri(vscode.Uri.joinPath(this.services.context.extensionUri, 'media', f));
+        const nonce = Array.from({ length: 32 }, () => Math.floor(Math.random() * 36).toString(36)).join('');
+        const pane = `
+      <section class="pane">
+        <div class="path" title="Click or Alt+F1 to choose a source"></div>
+        <div class="cols"></div>
+        <div class="list"><div class="spacer"></div></div>
+        <div class="status"></div>
+      </section>`;
+        // F1..F10; main.js fills in the label of the layer that matches the held modifier keys
+        const keys = Array.from({ length: 10 }, (_, i) =>
+            `<button tabindex="-1" data-key="F${i + 1}" disabled><b>F${i + 1}</b><span></span></button>`).join('');
+        // style-src needs 'unsafe-inline' for the icon theme stylesheet injected at runtime
+        const csp = [
+            `default-src 'none'`,
+            `style-src ${webview.cspSource} 'unsafe-inline'`,
+            `font-src ${webview.cspSource}`,
+            `img-src ${webview.cspSource} data:`,
+            `script-src 'nonce-${nonce}'`,
+        ].join('; ');
+        return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="${csp};">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link href="${media('main.css')}" rel="stylesheet">
+  <style id="icon-theme"></style>
+  <title>Twin Pane</title>
+</head>
+<body>
+  <div id="app">
+    <div id="panes">${pane}${pane}</div>
+    <div id="keys">${keys}</div>
+  </div>
+  <div id="popup" hidden></div>
+  <div id="modal" hidden></div>
+  <script nonce="${nonce}" src="${media('main.js')}"></script>
+</body>
+</html>`;
+    }
+}

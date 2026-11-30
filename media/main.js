@@ -1,0 +1,1457 @@
+// Webview side of Twin Pane: rendering, keyboard navigation, cursor, selection and dialogs.
+// File operations live in the extension host; F-keys arrive there as VS Code keybindings.
+// @ts-check
+(function () {
+    // @ts-ignore
+    const vscode = acquireVsCodeApi();
+
+    const fontSize = parseFloat(getComputedStyle(document.body).fontSize) || 13;
+    const ROW_H = Math.ceil(fontSize * 1.6);
+    document.documentElement.style.setProperty('--row-h', ROW_H + 'px');
+
+    /** Icon width plus paddings of a brief view cell, in px (see .row in main.css). */
+    const BRIEF_EXTRA = 16 + 6 + 6 + 12;
+    const BRIEF_MIN_W = 90;
+
+    /** Width of the Modified column per date format, in ch. */
+    const DATE_WIDTH = { 'YYYY-MM-DD': 10, 'YYYY-MM-DD HH:mm': 16, 'YYYY-MM-DD HH:mm:ss': 19 };
+
+    /**
+     * @typedef {{ name: string, dir: boolean, size?: number, mtime?: number, link?: boolean,
+     *   hidden?: boolean, icon?: string, up?: boolean }} Entry
+     * @typedef {'name' | 'ext' | 'size' | 'mtime'} SortKey
+     * @typedef {{ rows: number, cols: { left: number, width: number }[], total: number }} BriefLayout
+     * @typedef {{ index: number, el: HTMLElement, header: HTMLElement, cols: HTMLElement, list: HTMLElement,
+     *   spacer: HTMLElement, status: HTMLElement, path: string, isRoot: boolean, raw: Entry[], entries: Entry[],
+     *   cursor: number, selected: Set<string>, view: 'brief' | 'detailed', sortKey: SortKey, sortDesc: boolean,
+     *   shiftMode: boolean | null, widths: number[] | null, layout: BriefLayout | null, layoutKey: string }} Pane
+     */
+
+    /** @type {Pane[]} */
+    const panes = Array.from(document.querySelectorAll('.pane')).map((el, index) => ({
+        index,
+        el: /** @type {HTMLElement} */ (el),
+        header: /** @type {HTMLElement} */ (el.querySelector('.path')),
+        cols: /** @type {HTMLElement} */ (el.querySelector('.cols')),
+        list: /** @type {HTMLElement} */ (el.querySelector('.list')),
+        spacer: /** @type {HTMLElement} */ (el.querySelector('.spacer')),
+        status: /** @type {HTMLElement} */ (el.querySelector('.status')),
+        path: '',
+        isRoot: true,
+        raw: [],
+        entries: [],
+        cursor: 0,
+        selected: new Set(),
+        view: 'detailed',
+        sortKey: 'name',
+        sortDesc: false,
+        shiftMode: null,
+        widths: null,
+        layout: null,
+        layoutKey: '',
+    }));
+    let active = 0;
+
+    let config = { showExt: false, dateFormat: 'YYYY-MM-DD HH:mm', showHidden: true };
+    let icons = { folder: '_folder', file: '_file' };
+
+    const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+
+    /** @type {{ pane: number, items: {group: string, label: string, description: string}[], index: number } | null} */
+    let popup = null;
+    const popupEl = /** @type {HTMLElement} */ (document.getElementById('popup'));
+
+    let modalSent = false;
+    /**
+     * Tells the host whether a dialog or popup is open. Keys typed there still reach VS Code
+     * keybindings (Delete, F5...), which the host ignores while this is set.
+     */
+    function syncModal() {
+        const open = !!(dialog || popup);
+        if (open !== modalSent) {
+            modalSent = open;
+            vscode.postMessage({ type: 'modal', open });
+        }
+    }
+
+    // ------------------------------------------------------------ formatting
+
+    /** @param {number} n */
+    const pad = n => String(n).padStart(2, '0');
+
+    /** @param {number | undefined} ms */
+    function fmtDate(ms) {
+        if (ms === undefined) return '';
+        const d = new Date(ms);
+        let s = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+        if (config.dateFormat !== 'YYYY-MM-DD') s += ` ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+        if (config.dateFormat === 'YYYY-MM-DD HH:mm:ss') s += `:${pad(d.getSeconds())}`;
+        return s;
+    }
+
+    const UNITS = ['B', 'KB', 'MB', 'GB', 'TB'];
+
+    /** @param {number} n */
+    function fmtSize(n) {
+        let i = 0;
+        while (n >= 1024 && i < UNITS.length - 1) {
+            n /= 1024;
+            i++;
+        }
+        return `${i === 0 ? n : n.toFixed(1)} ${UNITS[i]}`;
+    }
+
+    /** CSS class for the size colour: B, KB, MB, GB+. @param {number} n */
+    const sizeClass = n => (n < 1024 ? 'sz-b' : n < 1024 * 1024 ? 'sz-kb' : n < 1024 * 1024 * 1024 ? 'sz-mb' : 'sz-gb');
+
+    /** Extension without the dot; dot files and folders have none. @param {Entry} e */
+    function extOf(e) {
+        if (e.dir) return '';
+        const dot = e.name.lastIndexOf('.');
+        return dot > 0 ? e.name.slice(dot + 1) : '';
+    }
+
+    /**
+     * @param {string} tag @param {string} [cls] @param {string} [text]
+     * @returns {HTMLElement}
+     */
+    function el(tag, cls, text) {
+        const node = document.createElement(tag);
+        if (cls) node.className = cls;
+        if (text !== undefined) node.textContent = text;
+        return node;
+    }
+
+    /**
+     * Far-style masks: "*.ts;*.json", "?" and "*" wildcards, case-insensitive.
+     * A mask without wildcards matches as a substring of the name.
+     * @param {string} text @returns {(name: string) => boolean}
+     */
+    function compileMask(text) {
+        const parts = text
+            .split(/[;,]/)
+            .map(s => s.trim())
+            .filter(Boolean)
+            .map(p => (p === '*.*' ? '*' : /[*?]/.test(p) ? p : `*${p}*`));
+        if (!parts.length) return () => true;
+        const res = parts.map(p => {
+            const src = p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+            return new RegExp(`^${src}$`, 'i');
+        });
+        return name => res.some(r => r.test(name));
+    }
+
+    // ---------------------------------------------------------------- sorting
+
+    /** Entries of the listing that are shown (hidden ones only if enabled). @param {Pane} p */
+    const visibleRaw = p => (config.showHidden ? p.raw.slice() : p.raw.filter(e => !e.hidden));
+
+    /** @param {Pane} p */
+    function sortEntries(p) {
+        const key = p.sortKey;
+        const dir = p.sortDesc ? -1 : 1;
+        /** @param {Entry} a @param {Entry} b */
+        const cmp = (a, b) => {
+            if (a.dir !== b.dir) return a.dir ? -1 : 1; // folders always first
+            let r = 0;
+            if (key === 'ext') r = collator.compare(extOf(a), extOf(b));
+            else if (key === 'size' && !a.dir) r = (a.size ?? -1) - (b.size ?? -1);
+            else if (key === 'mtime') r = (a.mtime ?? 0) - (b.mtime ?? 0);
+            return (r || collator.compare(a.name, b.name)) * dir;
+        };
+        /** @type {Entry[]} */
+        const entries = p.isRoot ? [] : [{ name: '..', dir: true, up: true }];
+        entries.push(...visibleRaw(p).sort(cmp));
+        p.entries = entries;
+        p.widths = null;
+        p.layoutKey = '';
+    }
+
+    /** Re-sorts and keeps the cursor on the same item. @param {Pane} p */
+    function resort(p) {
+        const name = p.entries[p.cursor]?.name;
+        const prev = p.cursor;
+        sortEntries(p);
+        const i = p.entries.findIndex(e => e.name === name);
+        // The item may have been hidden; stay near the old position then
+        p.cursor = i >= 0 ? i : Math.max(0, Math.min(prev, p.entries.length - 1));
+        renderHeader(p);
+        ensureVisible(p);
+        render(p);
+        postState();
+    }
+
+    /** @param {Pane} p @param {SortKey} key */
+    function sortBy(p, key) {
+        if (p.sortKey === key) p.sortDesc = !p.sortDesc;
+        else {
+            p.sortKey = key;
+            p.sortDesc = false;
+        }
+        resort(p);
+        postViewState();
+    }
+
+    // ------------------------------------------------------------- rendering
+
+    /** Column header of the detailed view. @param {Pane} p */
+    function renderHeader(p) {
+        const brief = p.view === 'brief';
+        p.el.classList.toggle('brief', brief);
+        p.el.classList.toggle('show-ext', config.showExt);
+        const cols = ['minmax(0, 1fr)'];
+        if (config.showExt) cols.push('7ch');
+        cols.push('9ch', `${DATE_WIDTH[/** @type {keyof DATE_WIDTH} */ (config.dateFormat)] ?? 16}ch`);
+        p.el.style.setProperty('--grid', cols.join(' '));
+
+        /** @type {[SortKey, string, string][]} */
+        const defs = [['name', 'Name', 'name']];
+        if (config.showExt) defs.push(['ext', 'Ext', 'ext']);
+        defs.push(['size', 'Size', 'size'], ['mtime', 'Modified', 'date']);
+        p.cols.replaceChildren(
+            ...defs.map(([key, label, cls]) => {
+                const h = el('span', cls + (p.sortKey === key ? ' sorted' : ''), label);
+                if (p.sortKey === key) h.append(el('i', 'arrow', p.sortDesc ? '▼' : '▲'));
+                h.title = `Sort by ${label.toLowerCase()} (click again to reverse)`;
+                h.addEventListener('mousedown', ev => {
+                    ev.preventDefault();
+                    if (active !== p.index) setActive(p.index);
+                    sortBy(p, key);
+                });
+                return h;
+            }),
+        );
+    }
+
+    /** @param {Pane} p @param {number} i */
+    function makeRow(p, i) {
+        const e = p.entries[i];
+        const row = el('div');
+        row.className =
+            'row' +
+            (e.dir ? ' dir' : '') +
+            (e.link ? ' link' : '') +
+            (e.hidden ? ' hidden' : '') +
+            (p.selected.has(e.name) ? ' selected' : '') +
+            (i === p.cursor ? ' cursor' : '');
+        row.dataset.index = String(i);
+        return row;
+    }
+
+    /** @param {Entry} e @param {string} text */
+    function nameCell(e, text) {
+        const name = el('span', 'name');
+        const icon = e.icon ?? (e.dir ? icons.folder : icons.file);
+        name.append(el('span', `icon ti-${e.up ? icons.folder : icon}`), el('span', 'text', text));
+        return name;
+    }
+
+    /** @param {Pane} p */
+    function render(p) {
+        if (p.view === 'brief') renderBrief(p);
+        else renderDetailed(p);
+        renderStatus(p);
+    }
+
+    /** @param {Pane} p */
+    function renderDetailed(p) {
+        const n = p.entries.length;
+        p.spacer.style.height = n * ROW_H + 'px';
+        p.spacer.style.width = '';
+        const top = p.list.scrollTop;
+        const first = Math.max(0, Math.floor(top / ROW_H) - 2);
+        const last = Math.min(n, Math.ceil((top + p.list.clientHeight) / ROW_H) + 2);
+        const frag = document.createDocumentFragment();
+        for (let i = first; i < last; i++) {
+            const e = p.entries[i];
+            const row = makeRow(p, i);
+            row.style.top = i * ROW_H + 'px';
+            const ext = config.showExt ? extOf(e) : '';
+            row.append(nameCell(e, ext ? e.name.slice(0, -ext.length - 1) : e.name));
+            if (config.showExt) row.append(el('span', 'ext', ext));
+            const size = el('span', 'size');
+            if (!e.dir && e.size !== undefined) {
+                size.textContent = fmtSize(e.size);
+                size.classList.add(sizeClass(e.size));
+            }
+            row.append(size, el('span', 'date', e.up ? '' : fmtDate(e.mtime)));
+            frag.append(row);
+        }
+        p.spacer.replaceChildren(frag);
+    }
+
+    /** Items per column in the brief view. @param {Pane} p */
+    const rowsPerCol = p => Math.max(1, Math.floor(p.list.clientHeight / ROW_H));
+
+    const measureCtx = /** @type {CanvasRenderingContext2D} */ (document.createElement('canvas').getContext('2d'));
+
+    /**
+     * Brief view: items flow top to bottom, then into the next column. Each column is as wide
+     * as its longest name (capped at the pane width).
+     * @param {Pane} p @returns {BriefLayout}
+     */
+    function briefLayout(p) {
+        const rows = rowsPerCol(p);
+        const maxW = Math.max(BRIEF_MIN_W, p.list.clientWidth - 2);
+        const key = `${rows}:${maxW}`;
+        if (p.layout && p.layoutKey === key) return p.layout;
+        if (!p.widths) {
+            // Measured semibold, the weight of the cursor row, so the name fits when highlighted
+            const cs = getComputedStyle(p.list);
+            measureCtx.font = `600 ${cs.fontSize} ${cs.fontFamily}`;
+            p.widths = p.entries.map(e => measureCtx.measureText(e.name).width);
+        }
+        const cols = [];
+        let left = 0;
+        for (let start = 0; start < p.entries.length; start += rows) {
+            let w = 0;
+            for (let i = start; i < Math.min(p.entries.length, start + rows); i++) w = Math.max(w, p.widths[i]);
+            const width = Math.min(maxW, Math.max(BRIEF_MIN_W, Math.ceil(w) + BRIEF_EXTRA));
+            cols.push({ left, width });
+            left += width;
+        }
+        p.layout = { rows, cols, total: left };
+        p.layoutKey = key;
+        return p.layout;
+    }
+
+    /** @param {Pane} p */
+    function renderBrief(p) {
+        const layout = briefLayout(p);
+        p.spacer.style.height = '100%';
+        p.spacer.style.width = layout.total + 'px';
+        const sl = p.list.scrollLeft;
+        const sr = sl + p.list.clientWidth;
+        const frag = document.createDocumentFragment();
+        layout.cols.forEach((col, c) => {
+            if (col.left + col.width < sl || col.left > sr) return;
+            for (let r = 0; r < layout.rows; r++) {
+                const i = c * layout.rows + r;
+                if (i >= p.entries.length) break;
+                const row = makeRow(p, i);
+                row.style.top = r * ROW_H + 'px';
+                row.style.left = col.left + 'px';
+                row.style.width = col.width + 'px';
+                row.title = p.entries[i].name;
+                row.append(nameCell(p.entries[i], p.entries[i].name));
+                frag.append(row);
+            }
+        });
+        p.spacer.replaceChildren(frag);
+    }
+
+    /** "Size: ..., files: ..., folders: ..." for the folder, or for the selection (in red). @param {Pane} p */
+    function renderStatus(p) {
+        const sel = p.selected.size > 0;
+        let bytes = 0;
+        let files = 0;
+        let dirs = 0;
+        for (const e of visibleRaw(p)) {
+            if (sel && !p.selected.has(e.name)) continue;
+            if (e.dir) dirs++;
+            else {
+                files++;
+                bytes += e.size || 0;
+            }
+        }
+        p.status.textContent = `Size: ${fmtSize(bytes)}, files: ${files}, folders: ${dirs}`;
+        p.status.classList.toggle('has-selection', sel);
+    }
+
+    /** @param {Pane} p */
+    function ensureVisible(p) {
+        const l = p.list;
+        if (p.view === 'brief') {
+            const layout = briefLayout(p);
+            const col = layout.cols[Math.floor(p.cursor / layout.rows)];
+            if (!col) return;
+            if (col.left < l.scrollLeft) l.scrollLeft = col.left;
+            else if (col.left + col.width > l.scrollLeft + l.clientWidth) l.scrollLeft = col.left + col.width - l.clientWidth;
+            return;
+        }
+        const y = p.cursor * ROW_H;
+        if (y < l.scrollTop) l.scrollTop = y;
+        else if (y + ROW_H > l.scrollTop + l.clientHeight) l.scrollTop = y + ROW_H - l.clientHeight;
+    }
+
+    /** Items per screen. @param {Pane} p */
+    function pageSize(p) {
+        if (p.view === 'detailed') return Math.max(1, Math.floor(p.list.clientHeight / ROW_H) - 1);
+        const layout = briefLayout(p);
+        const sl = p.list.scrollLeft;
+        const sr = sl + p.list.clientWidth;
+        const visible = layout.cols.filter(c => c.left >= sl - 1 && c.left + c.width <= sr + 1).length;
+        return layout.rows * Math.max(1, visible);
+    }
+
+    /** Left / Right: one column in the brief view, one page in the detailed view. @param {Pane} p */
+    const sideStep = p => (p.view === 'brief' ? rowsPerCol(p) : pageSize(p));
+
+    function postState() {
+        vscode.postMessage({
+            type: 'state',
+            state: {
+                active,
+                panes: panes.map(p => ({ cursor: p.entries[p.cursor]?.name, selected: [...p.selected] })),
+            },
+        });
+    }
+
+    function postViewState() {
+        vscode.postMessage({
+            type: 'viewState',
+            panes: panes.map(p => ({ view: p.view, sortKey: p.sortKey, sortDesc: p.sortDesc })),
+        });
+    }
+
+    /** @param {Pane} p @param {'brief' | 'detailed'} view */
+    function setView(p, view) {
+        if (p.view === view) return;
+        p.view = view;
+        p.layoutKey = '';
+        p.list.scrollTop = 0;
+        p.list.scrollLeft = 0;
+        renderHeader(p);
+        ensureVisible(p);
+        render(p);
+        postViewState();
+    }
+
+    /** @param {number} i */
+    function setActive(i) {
+        active = i;
+        for (const p of panes) {
+            p.el.classList.toggle('active', p.index === i);
+            render(p);
+        }
+        postState();
+    }
+
+    // ------------------------------------------------------------- selection
+    // Persistent: plain cursor movement and clicks never change the selection.
+
+    /** @param {Pane} p @param {number} i @param {boolean} on */
+    function setSelected(p, i, on) {
+        const e = p.entries[i];
+        if (!e || e.up) return;
+        if (on) p.selected.add(e.name);
+        else p.selected.delete(e.name);
+    }
+
+    /** @param {Pane} p @param {number} i */
+    const isSelected = (p, i) => p.selected.has(p.entries[i]?.name ?? '');
+
+    /** @param {Pane} p @param {number} i */
+    const toggle = (p, i) => setSelected(p, i, !isSelected(p, i));
+
+    /** @param {Pane} p @param {number} idx */
+    function clampIndex(p, idx) {
+        return Math.max(0, Math.min(p.entries.length - 1, idx));
+    }
+
+    /** @param {Pane} p @param {number} idx */
+    function setCursor(p, idx) {
+        if (!p.entries.length) return;
+        p.cursor = clampIndex(p, idx);
+        ensureVisible(p);
+        render(p);
+        postState();
+    }
+
+    /**
+     * Shift+movement (Far style): the first item decides whether this Shift sequence selects
+     * or deselects; every item the cursor leaves gets that state. At the end of the list the
+     * item under the cursor is marked.
+     * @param {Pane} p @param {number} idx
+     */
+    function shiftMove(p, idx) {
+        if (!p.entries.length) return;
+        const from = p.cursor;
+        const to = clampIndex(p, idx);
+        if (p.shiftMode === null) p.shiftMode = !isSelected(p, from);
+        if (to === from) setSelected(p, from, p.shiftMode);
+        const step = to > from ? 1 : -1;
+        for (let i = from; i !== to; i += step) setSelected(p, i, p.shiftMode);
+        setCursor(p, to);
+    }
+
+    /** @param {Pane} p @param {number} idx @param {KeyboardEvent} e */
+    function move(p, idx, e) {
+        if (e.shiftKey) shiftMove(p, idx);
+        else setCursor(p, idx);
+    }
+
+    /** @param {Pane} p */
+    function activate(p) {
+        const e = p.entries[p.cursor];
+        if (e) vscode.postMessage({ type: 'activate', pane: p.index, name: e.name });
+    }
+
+    let lastMask = '*.*';
+    let lastMaskDirs = false;
+
+    /** Numpad +/-: select or deselect by mask. @param {Pane} p @param {boolean} select */
+    function maskDialog(p, select) {
+        const verb = select ? 'Select' : 'Deselect';
+        openDialog(
+            {
+                title: verb,
+                fields: [
+                    { kind: 'text', id: 'mask', label: 'File mask(s), separated by ; or ,', value: lastMask, mono: true, required: true },
+                    { kind: 'checkbox', id: 'dirs', label: 'Include folders', value: lastMaskDirs },
+                ],
+                buttons: [
+                    { id: 'ok', label: verb, primary: true },
+                    { id: 'cancel', label: 'Cancel' },
+                ],
+            },
+            result => {
+                if (!result) return;
+                lastMask = String(result.values.mask);
+                lastMaskDirs = result.values.dirs === true;
+                const matches = compileMask(lastMask);
+                p.entries.forEach((e, i) => {
+                    if ((!e.dir || lastMaskDirs) && matches(e.name)) setSelected(p, i, select);
+                });
+                render(p);
+                postState();
+            },
+        );
+    }
+
+    /** Numpad *: invert the selection of files. @param {Pane} p */
+    function invertSelection(p) {
+        p.entries.forEach((e, i) => {
+            if (!e.dir) toggle(p, i);
+        });
+        render(p);
+        postState();
+    }
+
+    // -------------------------------------------------------------- keyboard
+
+    window.addEventListener('keydown', e => {
+        if (dialog) {
+            dialogKey(e);
+            return;
+        }
+        if (popup) {
+            popupKey(e);
+            return;
+        }
+        if (e.altKey) return; // Alt+F1, Alt+F7 ... are VS Code keybindings
+        const p = panes[active];
+        const ctrl = e.ctrlKey || e.metaKey;
+
+        switch (e.code) {
+            case 'NumpadAdd':
+            case 'NumpadSubtract':
+                if (ctrl) return;
+                e.preventDefault();
+                maskDialog(p, e.code === 'NumpadAdd');
+                return;
+            case 'NumpadMultiply':
+                if (ctrl) return;
+                e.preventDefault();
+                invertSelection(p);
+                return;
+        }
+
+        switch (e.key) {
+            case 'Tab':
+                if (ctrl) return;
+                setActive(1 - active);
+                break;
+            case 'ArrowUp':
+                if (ctrl) return; // Ctrl+Up = go up (keybinding)
+                move(p, p.cursor - 1, e);
+                break;
+            case 'ArrowDown':
+                move(p, p.cursor + 1, e);
+                break;
+            case 'ArrowLeft':
+                move(p, p.cursor - sideStep(p), e);
+                break;
+            case 'ArrowRight':
+                move(p, p.cursor + sideStep(p), e);
+                break;
+            case 'PageUp':
+                if (ctrl) return; // Ctrl+PageUp = go up (keybinding)
+                move(p, p.cursor - pageSize(p), e);
+                break;
+            case 'PageDown':
+                if (ctrl) return; // Ctrl+PageDown = enter archive (keybinding)
+                move(p, p.cursor + pageSize(p), e);
+                break;
+            case 'Home':
+                move(p, 0, e);
+                break;
+            case 'End':
+                move(p, p.entries.length - 1, e);
+                break;
+            case 'Enter':
+                if (ctrl) return;
+                if (e.shiftKey) {
+                    // Shift+Enter: open the folder in the system's file manager
+                    const entry = p.entries[p.cursor];
+                    if (entry) vscode.postMessage({ type: 'openExternal', pane: p.index, name: entry.name });
+                    break;
+                }
+                activate(p);
+                break;
+            case 'Backspace':
+                vscode.postMessage({ type: 'up', pane: active });
+                break;
+            case 'Insert':
+                if (ctrl || e.shiftKey) return;
+                toggle(p, p.cursor);
+                setCursor(p, p.cursor + 1);
+                break;
+            case ' ':
+                toggle(p, p.cursor);
+                render(p);
+                postState();
+                break;
+            case 'a':
+            case 'A':
+                // Attributes: a VS Code keybinding, which also keeps VS Code's own "Select All" from
+                // running (it would select the text of the page, including the dialog it opens)
+                if (!ctrl) return;
+                break;
+            case 'Escape':
+                if (!p.selected.size) return;
+                p.selected.clear();
+                render(p);
+                postState();
+                break;
+            default:
+                return;
+        }
+        e.preventDefault();
+    });
+
+    window.addEventListener('keyup', e => {
+        if (e.key === 'Shift') for (const p of panes) p.shiftMode = null;
+    });
+
+    // ----------------------------------------------------------------- mouse
+
+    for (const p of panes) {
+        p.list.addEventListener('mousedown', e => {
+            if (e.button !== 0) return;
+            if (active !== p.index) setActive(p.index);
+            const row = /** @type {HTMLElement | null} */ (/** @type {HTMLElement} */ (e.target).closest('.row'));
+            if (!row) return;
+            const i = Number(row.dataset.index);
+            const ctrl = e.ctrlKey || e.metaKey;
+            if (e.shiftKey) {
+                // Range from the cursor to the clicked item; the clicked item decides select / deselect
+                const on = !isSelected(p, i);
+                for (let k = Math.min(p.cursor, i); k <= Math.max(p.cursor, i); k++) setSelected(p, k, on);
+            } else if (ctrl) {
+                toggle(p, i);
+            }
+            p.cursor = i;
+            render(p);
+            postState();
+            // Rows are re-created on every render, so the browser's dblclick event never fires
+            // on them; the click count of mousedown is reliable.
+            if (e.detail === 2 && !e.shiftKey && !ctrl) activate(p);
+        });
+        p.list.addEventListener('scroll', () => render(p));
+        p.header.addEventListener('click', () => {
+            setActive(p.index);
+            vscode.postMessage({ type: 'command', id: 'sources' });
+        });
+    }
+
+    // ---------------------------------------------------------------- key bar
+
+    /**
+     * Labels and commands of F1..F10 per modifier combination (see the keybindings in
+     * package.json). A combination without an entry shows an empty bar.
+     * @type {Record<string, Record<string, [string, string]>>}
+     */
+    const keyLayers = {
+        '': {
+            F4: ['Edit', 'edit'],
+            F5: ['Copy', 'copy'],
+            F6: ['Move', 'move'],
+            F7: ['Folder', 'mkdir'],
+            F8: ['Delete', 'delete'],
+            F9: ['Settings', 'settings'],
+        },
+        shift: {
+            F1: ['Archive', 'createArchive'],
+            F4: ['New file', 'createFile'],
+            F6: ['Rename', 'rename'],
+            F8: ['Purge', 'deletePermanently'],
+        },
+        alt: {
+            F1: ['Source', 'sources'],
+            F6: ['Link', 'link'],
+            F7: ['Find', 'search'],
+        },
+    };
+    const keyButtons = /** @type {HTMLButtonElement[]} */ ([...document.querySelectorAll('#keys button')]);
+    let keyLayer = /** @type {string | null} */ (null);
+
+    /** Shows the layer of the held modifier keys. @param {KeyboardEvent | MouseEvent | null} e */
+    function updateKeyBar(e) {
+        const mods = e ? [e.ctrlKey || e.metaKey ? 'ctrl' : '', e.altKey ? 'alt' : '', e.shiftKey ? 'shift' : ''] : [];
+        const layer = mods.filter(Boolean).join('+');
+        if (layer === keyLayer) return;
+        keyLayer = layer;
+        const keys = keyLayers[layer] || {};
+        for (const btn of keyButtons) {
+            const [label, cmd] = keys[/** @type {string} */ (btn.dataset.key)] || ['', ''];
+            /** @type {HTMLElement} */ (btn.lastElementChild).textContent = label;
+            btn.dataset.cmd = cmd;
+            btn.disabled = !cmd;
+        }
+    }
+
+    for (const btn of keyButtons) {
+        btn.addEventListener('click', () => {
+            if (btn.dataset.cmd) vscode.postMessage({ type: 'command', id: btn.dataset.cmd });
+        });
+    }
+    // Capture phase: the other handlers may stop or skip the event (dialogs, popup, Alt keys)
+    window.addEventListener('keydown', updateKeyBar, true);
+    window.addEventListener('keyup', updateKeyBar, true);
+    // Modifiers pressed or released while the panel had no focus
+    window.addEventListener('mousemove', updateKeyBar, true);
+    window.addEventListener('mousedown', updateKeyBar, true);
+    updateKeyBar(null);
+
+    // ----------------------------------------------------------- source popup
+
+    /** @param {{pane: number, items: {group: string, label: string, description: string}[], current: number}} m */
+    function openPopup(m) {
+        if (!m.items.length) return;
+        setActive(m.pane);
+        popup = { pane: m.pane, items: m.items, index: Math.max(0, m.current) };
+        renderPopup();
+        syncModal();
+    }
+
+    function closePopup() {
+        popup = null;
+        popupEl.hidden = true;
+        popupEl.replaceChildren();
+        syncModal();
+    }
+
+    /** @param {number} i */
+    function pickPopup(i) {
+        if (!popup) return;
+        vscode.postMessage({ type: 'pickSource', pane: popup.pane, index: i });
+        closePopup();
+    }
+
+    function renderPopup() {
+        if (!popup) return;
+        const frag = document.createDocumentFragment();
+        let group = '';
+        popup.items.forEach((item, i) => {
+            if (item.group !== group) {
+                group = item.group;
+                frag.append(el('span', 'group', group));
+            }
+            const row = el('div', 'item' + (i === popup?.index ? ' current' : ''));
+            row.append(el('span', 'label', item.label), el('span', 'desc', item.description));
+            row.addEventListener('mousedown', ev => {
+                ev.preventDefault();
+                pickPopup(i);
+            });
+            frag.append(row);
+        });
+        popupEl.replaceChildren(frag);
+        popupEl.hidden = false;
+        const rect = panes[popup.pane].el.getBoundingClientRect();
+        popupEl.style.left = Math.max(4, rect.left + (rect.width - popupEl.offsetWidth) / 2) + 'px';
+        popupEl.style.top = rect.top + 2 * ROW_H + 'px';
+        popupEl.querySelector('.current')?.scrollIntoView({ block: 'nearest' });
+    }
+
+    /** @param {KeyboardEvent} e */
+    function popupKey(e) {
+        if (!popup) return;
+        if (e.altKey) return;
+        const n = popup.items.length;
+        switch (e.key) {
+            case 'ArrowUp':
+                popup.index = (popup.index - 1 + n) % n;
+                break;
+            case 'ArrowDown':
+                popup.index = (popup.index + 1) % n;
+                break;
+            case 'Home':
+            case 'PageUp':
+                popup.index = 0;
+                break;
+            case 'End':
+            case 'PageDown':
+                popup.index = n - 1;
+                break;
+            case 'Enter':
+                e.preventDefault();
+                pickPopup(popup.index);
+                return;
+            case 'Escape':
+                e.preventDefault();
+                closePopup();
+                return;
+            default: {
+                // Letter: jump to the next item starting with it; a drive letter picks it directly
+                if (e.key.length !== 1 || e.ctrlKey || e.metaKey) {
+                    e.preventDefault();
+                    return;
+                }
+                const k = e.key.toLowerCase();
+                const drive = popup.items.findIndex(it => it.label.toLowerCase() === k + ':');
+                if (drive >= 0) {
+                    e.preventDefault();
+                    pickPopup(drive);
+                    return;
+                }
+                for (let step = 1; step <= n; step++) {
+                    const i = (popup.index + step) % n;
+                    if (popup.items[i].label.toLowerCase().startsWith(k)) {
+                        popup.index = i;
+                        break;
+                    }
+                }
+            }
+        }
+        e.preventDefault();
+        renderPopup();
+    }
+
+    document.addEventListener(
+        'mousedown',
+        e => {
+            if (popup && !popupEl.contains(/** @type {Node} */ (e.target))) closePopup();
+        },
+        true,
+    );
+
+    // ---------------------------------------------------------------- dialogs
+    // Spec format: see DialogSpec in src/panel.ts.
+
+    /**
+     * @typedef {{ button: string, values: Record<string, string | boolean> }} DialogResult
+     * @typedef {{ title: string, wide?: boolean, loading?: string, fields: any[],
+     *   buttons: { id: string, label: string, primary?: boolean, danger?: boolean }[] }} DialogSpec
+     */
+
+    /**
+     * @typedef {HTMLInputElement | HTMLSelectElement} DialogInput
+     * @typedef {{ id: string, in?: (string | boolean)[], notIn?: (string | boolean)[] }} Condition
+     * @typedef {{ input: DialogInput, wrap: HTMLElement, when?: Condition[], allowed?: { id: string, map: Record<string, string[]> },
+     *   extensionFrom?: { id: string, map: Record<string, string> }, last?: string }} DialogRule
+     * @typedef {{ spec: DialogSpec, onDone: (r: DialogResult | undefined) => void, inputs: Map<string, DialogInput>,
+     *   required: Set<string>, patterns: Map<string, RegExp>, rules: DialogRule[], box: HTMLElement,
+     *   onAction?: (field: string, action: string) => void, statuses: Map<string, HTMLElement>,
+     *   afterShow?: (() => void)[] }} OpenDialog
+     */
+
+    /** @type {OpenDialog | null} */
+    let dialog = null;
+    /** Host id of the open dialog, for updates of its status fields. */
+    let dialogHostId = 0;
+    const modalEl = /** @type {HTMLElement} */ (document.getElementById('modal'));
+    let dialogSeq = 0;
+
+    const EYE_ICON =
+        '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M8 3C4.4 3 1.6 5.4.5 8c1.1 2.6 3.9 5 7.5 5s6.4-2.4 7.5-5C14.4 5.4 11.6 3 8 3zm0 8.5A3.5 3.5 0 1 1 8 4.5a3.5 3.5 0 0 1 0 7zM8 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/></svg>';
+
+    const INFO_ICON =
+        '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm0 1.2a5.8 5.8 0 1 1 0 11.6A5.8 5.8 0 0 1 8 2.2zM7.3 7h1.4v4.5H7.3V7zm.7-2.6a.9.9 0 1 1 0 1.8.9.9 0 0 1 0-1.8z"/></svg>';
+
+    /**
+     * Fills a status field (see StatusField in src/panel.ts); also used to update it.
+     * @param {HTMLElement} wrap @param {any} f @param {OpenDialog} d
+     */
+    function renderStatusField(wrap, f, d) {
+        const head = el('div', 'status-head');
+        const title = el('div', 'status-title');
+        title.append(el('span', 'label', f.label));
+        if (f.description) title.append(el('span', 'muted small', f.description));
+        const actions = el('div', 'status-actions');
+        for (const a of f.actions ?? []) {
+            const b = /** @type {HTMLButtonElement} */ (el('button', 'secondary small', a.label));
+            b.type = 'button';
+            if (a.title) b.title = a.title;
+            b.disabled = f.state === 'busy';
+            b.addEventListener('click', () => d.onAction?.(f.id, a.id));
+            actions.append(b);
+        }
+        head.append(title, actions);
+        const state = el('div', `status-state ${f.state}`);
+        state.append(el('span', 'dot'), el('span', '', f.text));
+        wrap.replaceChildren(head, state);
+        if (f.detail) wrap.append(el('div', 'muted mono small status-detail', f.detail));
+        if (f.note) wrap.append(el('div', 'muted small', f.note));
+    }
+
+    /** @param {HTMLElement} wrap @param {string} uid @param {string | undefined} text */
+    function addLabel(wrap, uid, text) {
+        if (!text) return;
+        const label = /** @type {HTMLLabelElement} */ (el('label', 'label', text));
+        label.htmlFor = uid;
+        wrap.append(label);
+    }
+
+    /**
+     * @param {any[]} fields @param {HTMLElement} parent
+     * @param {OpenDialog} d @param {(() => void)[]} afterShow
+     */
+    function buildFields(fields, parent, d, afterShow) {
+        for (const f of fields) {
+            const uid = `dlg-${++dialogSeq}`;
+            /** @param {DialogInput} input @param {HTMLElement} wrap */
+            const rule = (input, wrap) => {
+                if (f.when || f.allowed || f.extensionFrom) {
+                    d.rules.push({ input, wrap, when: f.when, allowed: f.allowed, extensionFrom: f.extensionFrom });
+                }
+            };
+            switch (f.kind) {
+                case 'text':
+                case 'password': {
+                    const wrap = el('div', 'field' + (f.inline ? ' inline' : ''));
+                    const input = /** @type {HTMLInputElement} */ (el('input', f.mono ? 'mono' : ''));
+                    input.type = f.kind;
+                    input.id = uid;
+                    input.value = f.value ?? '';
+                    input.spellcheck = false;
+                    input.autocomplete = f.kind === 'password' ? 'new-password' : 'off';
+                    input.readOnly = !!f.readonly;
+                    if (f.placeholder) input.placeholder = f.placeholder;
+                    if (f.title) input.title = f.title;
+                    input.addEventListener('input', () => input.classList.remove('invalid'));
+                    addLabel(wrap, uid, f.label);
+                    if (f.kind === 'password') {
+                        // The eye button shows the password while it is toggled on
+                        const row = el('div', 'password');
+                        const eye = /** @type {HTMLButtonElement} */ (el('button', 'eye'));
+                        eye.type = 'button';
+                        eye.title = 'Show password';
+                        eye.innerHTML = EYE_ICON;
+                        eye.addEventListener('click', () => {
+                            const show = input.type === 'password';
+                            input.type = show ? 'text' : 'password';
+                            eye.classList.toggle('on', show);
+                            eye.title = show ? 'Hide password' : 'Show password';
+                        });
+                        row.append(input, eye);
+                        wrap.append(row);
+                    } else {
+                        wrap.append(input);
+                    }
+                    parent.append(wrap);
+                    d.inputs.set(f.id, input);
+                    if (f.required) d.required.add(f.id);
+                    if (f.pattern) d.patterns.set(f.id, new RegExp(f.pattern, 'i'));
+                    rule(input, wrap);
+                    if (f.kind === 'text' && !f.readonly) {
+                        afterShow.push(() => {
+                            if (Array.isArray(f.select)) input.setSelectionRange(f.select[0], f.select[1]);
+                            else if (f.select === 'end') input.setSelectionRange(input.value.length, input.value.length);
+                            else input.select();
+                        });
+                    }
+                    break;
+                }
+                case 'select': {
+                    const wrap = el('div', 'field inline');
+                    addLabel(wrap, uid, f.label);
+                    const select = /** @type {HTMLSelectElement} */ (el('select'));
+                    select.id = uid;
+                    if (f.title) select.title = f.title;
+                    for (const o of f.options) {
+                        const opt = /** @type {HTMLOptionElement} */ (el('option', '', o.label));
+                        opt.value = o.value;
+                        opt.disabled = !!o.disabled;
+                        select.append(opt);
+                    }
+                    select.value = f.value;
+                    // The given value may be one the format does not support
+                    if (select.selectedOptions[0]?.disabled) {
+                        const first = [...select.options].find(o => !o.disabled);
+                        if (first) select.value = first.value;
+                    }
+                    // Nothing to choose (e.g. compression of a plain TAR, encryption "None" only)
+                    select.disabled = [...select.options].filter(o => !o.disabled).length < 2;
+                    if (select.disabled) wrap.classList.add('disabled');
+                    wrap.append(select);
+                    if (f.info) {
+                        // Explains disabled options; reachable with Tab so the tooltip also works without a mouse
+                        const info = el('span', 'info-icon');
+                        info.innerHTML = INFO_ICON;
+                        info.title = f.info;
+                        info.tabIndex = 0;
+                        info.setAttribute('role', 'img');
+                        info.setAttribute('aria-label', f.info);
+                        wrap.append(info);
+                    }
+                    parent.append(wrap);
+                    d.inputs.set(f.id, select);
+                    rule(select, wrap);
+                    break;
+                }
+                case 'checkbox': {
+                    const wrap = el('div', 'field check');
+                    const label = /** @type {HTMLLabelElement} */ (el('label'));
+                    const box = /** @type {HTMLInputElement} */ (el('input'));
+                    box.type = 'checkbox';
+                    box.checked = f.value === true;
+                    box.disabled = !!f.disabled;
+                    if (f.value === 'mixed') {
+                        // Items differ: cycles mixed -> on -> off -> mixed, mixed keeps each item as it is
+                        box.indeterminate = true;
+                        let state = 0;
+                        box.addEventListener('click', () => {
+                            state = (state + 1) % 3;
+                            box.checked = state === 1;
+                            box.indeterminate = state === 0;
+                            box.dispatchEvent(new Event('change'));
+                        });
+                    }
+                    if (f.disabled) label.classList.add('disabled');
+                    if (f.title) label.title = f.title;
+                    label.append(box, el('span', '', f.label));
+                    wrap.append(label);
+                    if (f.button) {
+                        const b = /** @type {HTMLButtonElement} */ (el('button', 'secondary small', f.button.label));
+                        b.type = 'button';
+                        b.disabled = !!f.button.disabled;
+                        if (f.button.title) b.title = f.button.title;
+                        wrap.append(b);
+                    }
+                    parent.append(wrap);
+                    d.inputs.set(f.id, box);
+                    rule(box, wrap);
+                    break;
+                }
+                case 'message':
+                    parent.append(
+                        el('div', 'message' + (f.muted ? ' muted' : '') + (f.mono ? ' mono' : '') + (f.error ? ' error' : ''), f.text),
+                    );
+                    break;
+                case 'info': {
+                    const grid = el('div', 'info');
+                    for (const [k, v] of f.rows) grid.append(el('span', 'muted', k), el('span', '', v));
+                    parent.append(grid);
+                    break;
+                }
+                case 'group': {
+                    const group = el('fieldset', 'group' + (f.columns ? ' columns' : ''));
+                    if (f.columns) group.style.setProperty('--columns', String(f.columns));
+                    group.append(el('legend', '', f.label));
+                    buildFields(f.fields, group, d, afterShow);
+                    parent.append(group);
+                    break;
+                }
+                case 'tabs': {
+                    const wrap = el('div', 'tabs');
+                    const strip = el('div', 'tabstrip');
+                    strip.setAttribute('role', 'tablist');
+                    wrap.append(strip);
+                    /** @type {{ tab: HTMLButtonElement, panel: HTMLElement }[]} */
+                    const all = [];
+                    /** @param {number} i */
+                    const select = i =>
+                        all.forEach((t, j) => {
+                            t.tab.classList.toggle('active', i === j);
+                            t.tab.setAttribute('aria-selected', String(i === j));
+                            t.panel.hidden = i !== j;
+                        });
+                    for (const [i, t] of f.tabs.entries()) {
+                        const tab = /** @type {HTMLButtonElement} */ (el('button', 'tab', t.label));
+                        tab.type = 'button';
+                        tab.setAttribute('role', 'tab');
+                        tab.addEventListener('click', () => select(i));
+                        const panel = el('div', 'tabpanel');
+                        panel.setAttribute('role', 'tabpanel');
+                        buildFields(t.fields, panel, d, afterShow);
+                        strip.append(tab);
+                        wrap.append(panel);
+                        all.push({ tab, panel });
+                    }
+                    select(0);
+                    parent.append(wrap);
+                    break;
+                }
+                case 'status': {
+                    const wrap = el('div', 'field status-field');
+                    renderStatusField(wrap, f, d);
+                    d.statuses.set(f.id, wrap);
+                    parent.append(wrap);
+                    break;
+                }
+            }
+        }
+    }
+
+    /** Value of an input for conditions; disabled inputs have none. @param {DialogInput | undefined} input */
+    function inputValue(input) {
+        if (!input || input.disabled) return undefined;
+        return input instanceof HTMLInputElement && input.type === 'checkbox' ? input.checked : input.value;
+    }
+
+    /**
+     * Enables / disables fields by their conditions, restricts dropdown options and keeps the
+     * file extension in sync with the format. Runs on every change; two passes settle chains
+     * like format -> split -> volume size.
+     * @param {OpenDialog} d
+     */
+    function applyRules(d) {
+        for (let pass = 0; pass < 2; pass++) {
+            for (const r of d.rules) {
+                const { input } = r;
+                if (r.allowed && input instanceof HTMLSelectElement) {
+                    const key = String(inputValue(d.inputs.get(r.allowed.id)) ?? '');
+                    const ok = r.allowed.map[key];
+                    for (const opt of input.options) opt.disabled = !!ok && !ok.includes(opt.value);
+                    if (input.selectedOptions[0]?.disabled) {
+                        const first = [...input.options].find(o => !o.disabled);
+                        if (first) input.value = first.value;
+                    }
+                }
+                let enabled = (r.when ?? []).every(c => {
+                    const v = inputValue(d.inputs.get(c.id));
+                    if (c.in && !c.in.includes(/** @type {any} */ (v))) return false;
+                    if (c.notIn && (v === undefined || c.notIn.includes(v))) return false;
+                    return true;
+                });
+                // A dropdown with nothing to choose from is disabled as well
+                if (input instanceof HTMLSelectElement && [...input.options].filter(o => !o.disabled).length < 2) enabled = false;
+                input.disabled = !enabled;
+                r.wrap.classList.toggle('disabled', !enabled);
+                for (const b of r.wrap.querySelectorAll('button.eye')) /** @type {HTMLButtonElement} */ (b).disabled = !enabled;
+                if (!enabled) input.classList.remove('invalid');
+                if (r.extensionFrom && input instanceof HTMLInputElement) {
+                    const now = String(inputValue(d.inputs.get(r.extensionFrom.id)) ?? '');
+                    if (r.last !== undefined && r.last !== now) {
+                        const from = r.extensionFrom.map[r.last] ?? '';
+                        const to = r.extensionFrom.map[now] ?? '';
+                        const v = input.value;
+                        if (from && v.toLowerCase().endsWith(from.toLowerCase())) input.value = v.slice(0, -from.length) + to;
+                    }
+                    r.last = now;
+                }
+            }
+        }
+    }
+
+    /**
+     * Shows a modal dialog. Enter triggers the primary button, Escape cancels.
+     * `onAction` gets clicks on the buttons of status fields, which keep the dialog open.
+     * @param {DialogSpec & { wide?: boolean }} spec @param {(r: DialogResult | undefined) => void} onDone
+     * @param {(field: string, action: string) => void} [onAction]
+     */
+    function openDialog(spec, onDone, onAction) {
+        if (dialog) finishDialog(undefined);
+        closePopup();
+        const box = el('div', spec.wide ? 'dialog wide' : 'dialog');
+        box.setAttribute('role', 'dialog');
+        box.setAttribute('aria-modal', 'true');
+        /** @type {OpenDialog} */
+        const d = { spec, onDone, inputs: new Map(), required: new Set(), patterns: new Map(), rules: [], box, onAction, statuses: new Map() };
+        dialog = d;
+        fillDialog(d, spec);
+        modalEl.replaceChildren(box);
+        modalEl.hidden = false;
+        syncModal();
+        focusDialog(d);
+    }
+
+    /**
+     * Replaces the contents of the open dialog, e.g. once its data has been loaded. The box
+     * stays, so it does not animate again.
+     * @param {DialogSpec} spec
+     */
+    function replaceDialog(spec) {
+        const d = dialog;
+        if (!d) return;
+        Object.assign(d, { spec, inputs: new Map(), required: new Set(), patterns: new Map(), rules: [], statuses: new Map() });
+        d.box.className = spec.wide ? 'dialog wide' : 'dialog';
+        fillDialog(d, spec);
+        focusDialog(d);
+    }
+
+    /**
+     * Builds title, fields and buttons. With `spec.loading` the text is shown next to the
+     * buttons, and everything but Cancel is disabled until the dialog is replaced.
+     * @param {OpenDialog} d @param {DialogSpec} spec
+     */
+    function fillDialog(d, spec) {
+        const box = d.box;
+        box.replaceChildren(el('div', 'title', spec.title));
+        const body = el('div', 'body');
+        /** @type {(() => void)[]} */
+        const afterShow = [];
+        buildFields(spec.fields, body, d, afterShow);
+        box.append(body);
+        applyRules(d);
+        body.addEventListener('input', () => applyRules(d));
+        body.addEventListener('change', () => applyRules(d));
+
+        const buttons = el('div', 'buttons');
+        if (spec.loading) {
+            buttons.append(el('span', 'loading', spec.loading));
+            for (const input of body.querySelectorAll('input, select, button')) {
+                /** @type {HTMLInputElement} */ (input).disabled = true;
+            }
+            body.querySelectorAll('.field').forEach(f => f.classList.add('disabled'));
+        }
+        for (const b of spec.buttons) {
+            const btn = /** @type {HTMLButtonElement} */ (
+                el('button', b.primary ? (b.danger ? 'primary danger' : 'primary') : b.danger ? 'secondary danger' : 'secondary', b.label)
+            );
+            btn.type = 'button';
+            btn.dataset.id = b.id;
+            btn.disabled = !!spec.loading && b.id !== 'cancel';
+            btn.addEventListener('click', () => finishDialog(b.id));
+            buttons.append(btn);
+        }
+        box.append(buttons);
+        d.afterShow = afterShow;
+    }
+
+    /** Focuses the first editable text field, else the primary button. @param {OpenDialog} d */
+    function focusDialog(d) {
+        const first =
+            d.box.querySelector('input[type=text]:not([readonly]):not(:disabled), input[type=password]:not(:disabled)') ??
+            d.box.querySelector('button.primary:not(:disabled)');
+        if (first) /** @type {HTMLElement} */ (first).focus();
+        else {
+            // While loading: an early Enter must not hit Cancel, so the box itself takes the focus
+            d.box.tabIndex = -1;
+            d.box.focus();
+        }
+        d.afterShow?.forEach(f => f());
+    }
+
+    /** @param {string | undefined} button */
+    function finishDialog(button) {
+        const d = dialog;
+        if (!d) return;
+        /** @type {DialogResult | undefined} */
+        let result;
+        // Enter while the data is still loading
+        if (button && button !== 'cancel' && d.spec.loading) return;
+        if (button && button !== 'cancel') {
+            /** @type {Record<string, string | boolean>} */
+            const values = {};
+            for (const [id, input] of d.inputs) {
+                values[id] =
+                    input instanceof HTMLInputElement && input.type === 'checkbox'
+                        ? input.indeterminate
+                            ? 'mixed'
+                            : input.checked
+                        : input.value;
+            }
+            // Disabled fields are neither required nor validated
+            for (const [id, input] of d.inputs) {
+                if (input.disabled) continue;
+                const v = String(values[id]);
+                const pattern = d.patterns.get(id);
+                if ((d.required.has(id) && !v.trim()) || (pattern && v.trim() && !pattern.test(v))) {
+                    input.classList.add('invalid');
+                    input.focus();
+                    return;
+                }
+            }
+            result = { button, values };
+        }
+        dialog = null;
+        modalEl.hidden = true;
+        modalEl.replaceChildren();
+        d.onDone(result);
+        syncModal();
+    }
+
+    /** @param {KeyboardEvent} e */
+    function dialogKey(e) {
+        if (!dialog) return;
+        const target = /** @type {HTMLElement} */ (e.target);
+        switch (e.key) {
+            case 'Escape':
+                e.preventDefault();
+                finishDialog(undefined);
+                return;
+            case 'Enter': {
+                if (e.altKey || e.ctrlKey || e.metaKey) return;
+                e.preventDefault();
+                if (target instanceof HTMLButtonElement && dialog.box.contains(target)) {
+                    if (!target.disabled) target.click();
+                    return;
+                }
+                const primary = dialog.spec.buttons.find(b => b.primary) ?? dialog.spec.buttons[0];
+                finishDialog(primary?.id);
+                return;
+            }
+            case 'Tab': {
+                // Keep the focus inside the dialog
+                const focusable = /** @type {HTMLElement[]} */ (
+                    Array.from(dialog.box.querySelectorAll('input, select, button, [tabindex="0"]')).filter(
+                        // Skips disabled fields and those on hidden tabs
+                        x => !(/** @type {HTMLInputElement} */ (x).disabled) && /** @type {HTMLElement} */ (x).offsetParent !== null,
+                    )
+                );
+                if (!focusable.length) return;
+                const i = focusable.indexOf(target);
+                const next = e.shiftKey ? (i <= 0 ? focusable.length - 1 : i - 1) : i < 0 || i === focusable.length - 1 ? 0 : i + 1;
+                e.preventDefault();
+                focusable[next].focus();
+                return;
+            }
+        }
+        // Everything else (typing, arrows, Right to drop the selection...) behaves natively
+    }
+
+    // Clicking the backdrop keeps the dialog open but must not move the focus out of it
+    modalEl.addEventListener('mousedown', e => {
+        if (e.target === modalEl) e.preventDefault();
+    });
+
+    // -------------------------------------------------------------- messages
+
+    /** @param {{pane: number, path: string, isRoot: boolean, entries: Entry[], focus?: string, clearSelection?: boolean}} m */
+    function applyListing(m) {
+        const p = panes[m.pane];
+        const samePath = p.path === m.path;
+        const prevEntries = p.entries;
+        const prevIndex = p.cursor;
+
+        p.raw = m.entries;
+        p.isRoot = m.isRoot;
+        p.path = m.path;
+        // The header is direction: rtl (to keep the end of long paths visible); the LTR marks
+        // stop trailing "\" or ":" from being moved to the front ("C:\" shown as "\:C")
+        p.header.textContent = '\u200E' + m.path + '\u200E';
+        p.header.title = m.path;
+        sortEntries(p);
+
+        /** @type {Map<string, number>} */
+        const index = new Map(p.entries.map((e, i) => [e.name, i]));
+        if (!samePath || m.clearSelection) p.selected.clear();
+        else for (const n of [...p.selected]) if (!index.has(n)) p.selected.delete(n);
+
+        let idx = -1;
+        if (m.focus !== undefined) {
+            const want = m.focus.toLowerCase();
+            idx = index.get(m.focus) ?? p.entries.findIndex(e => e.name.toLowerCase() === want);
+        }
+        if (idx < 0 && samePath) {
+            // Same item, or the nearest one that still exists (after delete / move)
+            for (let i = prevIndex; idx < 0 && i < prevEntries.length; i++) idx = index.get(prevEntries[i].name) ?? -1;
+            for (let i = prevIndex - 1; idx < 0 && i >= 0; i--) idx = index.get(prevEntries[i].name) ?? -1;
+        }
+        p.cursor = Math.max(0, idx);
+        if (!samePath) {
+            p.list.scrollTop = 0;
+            p.list.scrollLeft = 0;
+        }
+        ensureVisible(p);
+        render(p);
+        postState();
+    }
+
+    window.addEventListener('message', ev => {
+        const m = ev.data;
+        switch (m.type) {
+            case 'listing':
+                applyListing(m);
+                break;
+            case 'setActive':
+                setActive(m.pane);
+                break;
+            case 'showSources':
+                openPopup(m);
+                break;
+            case 'setView':
+                setView(panes[active], m.view);
+                break;
+            case 'viewState':
+                (m.panes || []).forEach((/** @type {any} */ v, /** @type {number} */ i) => {
+                    const p = panes[i];
+                    if (!p || !v) return;
+                    if (v.view === 'brief' || v.view === 'detailed') p.view = v.view;
+                    if (['name', 'ext', 'size', 'mtime'].includes(v.sortKey)) p.sortKey = v.sortKey;
+                    p.sortDesc = !!v.sortDesc;
+                    resort(p);
+                });
+                break;
+            case 'config':
+                config = {
+                    showExt: !!m.showExt,
+                    dateFormat: m.dateFormat in DATE_WIDTH ? m.dateFormat : 'YYYY-MM-DD HH:mm',
+                    showHidden: m.showHidden !== false,
+                };
+                for (const p of panes) {
+                    if (!config.showExt && p.sortKey === 'ext') p.sortKey = 'name';
+                    // Operations must not act on selected items that are no longer visible
+                    if (!config.showHidden) for (const e of p.raw) if (e.hidden) p.selected.delete(e.name);
+                    resort(p);
+                }
+                break;
+            case 'icons': {
+                icons = { folder: m.folder, file: m.file };
+                const style = document.getElementById('icon-theme');
+                if (style) style.textContent = m.css;
+                for (const p of panes) render(p);
+                break;
+            }
+            case 'dialog': {
+                const id = m.id;
+                openDialog(
+                    m.spec,
+                    result => {
+                        if (dialogHostId === id) dialogHostId = 0;
+                        vscode.postMessage({ type: 'dialogResult', id, result });
+                    },
+                    (field, action) => vscode.postMessage({ type: 'dialogAction', id, field, action }),
+                );
+                dialogHostId = id;
+                break;
+            }
+            case 'dialogReplace':
+                if (dialog && dialogHostId === m.id) replaceDialog(m.spec);
+                break;
+            case 'dialogUpdate': {
+                // A status field of the open dialog changed (e.g. a program was selected)
+                const wrap = dialog && dialogHostId === m.id ? dialog.statuses.get(m.field.id) : undefined;
+                if (dialog && wrap) {
+                    const focusedAction = wrap.contains(document.activeElement);
+                    renderStatusField(wrap, m.field, dialog);
+                    if (focusedAction) /** @type {HTMLElement | null} */ (wrap.querySelector('button:not(:disabled)'))?.focus();
+                }
+                break;
+            }
+        }
+    });
+
+    window.addEventListener('resize', () => {
+        for (const p of panes) {
+            ensureVisible(p);
+            render(p);
+        }
+        if (popup) renderPopup();
+    });
+
+    // VS Code keybindings (F5 etc.) are only active while the panes have focus
+    window.addEventListener('focus', () => vscode.postMessage({ type: 'focus', focused: true }));
+    window.addEventListener('blur', () => {
+        for (const p of panes) p.shiftMode = null;
+        updateKeyBar(null); // the keyup of a held modifier goes elsewhere
+        vscode.postMessage({ type: 'focus', focused: false });
+    });
+    vscode.postMessage({ type: 'focus', focused: document.hasFocus() });
+
+    for (const p of panes) renderHeader(p);
+    setActive(0);
+    vscode.postMessage({ type: 'ready' });
+})();

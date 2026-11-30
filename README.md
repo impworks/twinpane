@@ -1,0 +1,117 @@
+# Twin Pane Commander
+
+Two-panel file manager inside Visual Studio Code.
+
+<img width="965" height="649" alt="image" src="https://github.com/user-attachments/assets/a60cca6d-d2cc-49a4-8985-99ef9e8e69e6" />
+
+Features:
+
+* Files and folders:
+    * Normal operations: create, copy, delete, move, rename
+    * View and change file attributes
+    * Find by name / content
+    * Create symlinks and directory junctions
+* Archives:
+    * ZIP and TAR supported natively
+    * 7-zip and RAR supported if you have them installed
+    * Password-protected archives
+    * Multi-volume archives
+
+Planned in upcoming releases:
+
+* Browse network shares
+* Open files on remote servers (FTP, SSH)
+
+## Keys
+
+| Key | Action |
+|---|---|
+| Tab | Switch pane |
+| Arrows, PgUp/PgDn, Home/End | Move cursor (selection is kept) |
+| Left / Right | Previous / next column (brief view), page up / down (detailed view) |
+| Shift+movement | Select / deselect the items passed over |
+| Ctrl+click, Shift+click | Toggle item / range |
+| Insert, Space | Toggle item (Insert also moves down) |
+| Numpad + / - / * | Select by mask / deselect by mask / invert selection |
+| Esc | Clear selection (select all: Numpad + with `*`) |
+| Ctrl+A | Attributes and times of the selected items (local files only) |
+| Enter, double-click | Enter folder / open file with system default app |
+| Shift+Enter | Open folder in the system's file manager (File Explorer); on `..` the current folder |
+| Backspace | Go up |
+| Ctrl+Up, Ctrl+PageUp | Go up (out of an archive at its root); at the root of a drive, choose a source |
+| Ctrl+PageDown | Enter folder or archive |
+| Shift+F1 | Create an archive from the selected items |
+| Ctrl+1 / Ctrl+2 | Brief / detailed view |
+| Click on a column header | Sort by it, click again to reverse |
+| F4 | Open file in an editor tab |
+| Shift+F4 | Create a file and open it in an editor tab |
+| F5 / F6 | Copy / move to the other pane (target and conflict handling in the dialog) |
+| Shift+F6 | Rename |
+| Alt+F6 | Create hard links, directory junctions or symbolic links |
+| F7 | Create folder (nested with `/`) |
+| F8, Del | Delete to Recycle Bin |
+| Shift+F8, Shift+Del | Delete permanently |
+| Alt+F1, click on path | Choose source (drives, home, workspace folders) |
+| Alt+F7 | Find files (mask, text, case, location) |
+| Ctrl+R | Refresh |
+| F9 | Settings (status of 7-Zip and WinRAR) |
+
+Moving to another folder clears the selection.
+
+## Development
+
+```
+npm install
+```
+
+Open this folder in VS Code, press F5 ("Run Extension"), then in the new window run
+**Twin Pane: Open File Manager** from the Command Palette.
+
+## Archives
+
+Ctrl+PageDown on an archive shows its contents like a folder. Copy, move, delete, rename,
+F4 (edit and save back) and F7 work inside archives, between an archive and a folder, and
+between two archives. Copying into an archive opens "Add files to archive" with compression
+and encryption options. Passwords are asked for when an encrypted file is read or the archive
+is changed (or right away if the file list itself is encrypted) and kept for the session.
+
+ZIP support is built in (no dependencies): stored / Deflate, Zip64, split volumes
+(`name.z01`, ..., `name.zip`), reading of ZipCrypto and WinZip AES, writing of AES-256.
+Unchanged entries are copied raw when an archive is rewritten, so they are not recompressed.
+ZIP cannot encrypt the file list, so "Files and header" is disabled for it.
+
+TAR is built in as well: `.tar`, `.tar.gz` / `.tgz` and `.tar.zst` / `.tzst` (when the Node
+version of VS Code has Zstandard). ustar, PAX and GNU long names are read; long and non-ASCII
+names are written as PAX. TAR has no encryption or volumes. A compressed TAR is unpacked to a
+temporary file on the first read and recompressed as a whole when it changes. Hard links are
+stored as copies when an archive is rewritten; devices and FIFOs are not listed and are dropped.
+
+Other formats use external programs, run in the background without a console window. They are
+taken from the settings below, or searched in `PATH`; F9 shows whether they were found:
+
+- 7-Zip (`7z`, `7zz` or `7za`): 7Z archives (read and write, AES-256, encrypted file list),
+  RAR (read-only, if WinRAR is missing), `.tar.bz2` / `.tar.xz` / `.tar.lzma` / `.tar.Z`, and
+  read-only ISO, CAB, WIM, ARJ, LZH, CPIO, RPM, DEB, DMG, VHD(X), MSI, CHM, XAR, SquashFS and
+  single `.gz` / `.bz2` / `.xz` / `.lzma` / `.Z` files.
+- WinRAR (`rar`, the console program in the WinRAR folder): RAR archives, read and write.
+
+Without the program, opening such an archive shows what to install, and its format is
+greyed out in "Create archive" (the (i) next to the format list says why). Changes are applied
+with the program's delete / rename / add commands on a temporary copy, which is checked and
+then replaces the archive, so a failed operation leaves the archive unchanged.
+
+## Settings
+
+- `twinPane.detailedView.showExtensionColumn` - show extensions in a separate column.
+- `twinPane.detailedView.dateFormat` - `YYYY-MM-DD`, `YYYY-MM-DD HH:mm` (default) or `YYYY-MM-DD HH:mm:ss`.
+- `twinPane.integrations.sevenZipPath`, `twinPane.integrations.rarPath` - the 7-Zip / RAR console
+  program; empty means search `PATH`. Machine-specific, so not synchronized. Easiest to set with
+  "Select..." in the settings dialog (F9), which also shows the found version.
+
+View mode and sort order are remembered per pane. File icons come from the active VS Code
+file icon theme; built-in icons are used for themes without folder icons (Seti) or when no
+theme is selected.
+
+F-keys and Ctrl/Alt combinations are VS Code keybindings with `when: twinPane.focused`,
+so they can be remapped in Keyboard Shortcuts and only override VS Code defaults
+(F5 = debug etc.) while the file manager has focus.

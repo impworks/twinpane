@@ -1,0 +1,128 @@
+import * as vscode from 'vscode';
+import * as fsp from 'fs/promises';
+import * as path from 'path';
+import { attributeProvider } from './attributes';
+
+/** One row of a pane listing. */
+export interface Entry {
+    name: string;
+    dir: boolean;
+    size?: number;
+    mtime?: number;
+    link?: boolean;
+    /** Dot file / dot folder, or hidden / system attribute (Windows). */
+    hidden?: boolean;
+    /** CSS class suffix of the file icon, filled in by the panel. */
+    icon?: string;
+}
+
+const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+
+/**
+ * Lists a folder. Local folders use Node fs directly (much faster for large folders),
+ * everything else goes through vscode.workspace.fs so any FileSystemProvider works.
+ */
+export async function readEntries(dir: vscode.Uri): Promise<Entry[]> {
+    const entries = dir.scheme === 'file' ? await readLocal(dir.fsPath) : await readVirtual(dir);
+    return entries.sort((a, b) => (a.dir === b.dir ? collator.compare(a.name, b.name) : a.dir ? -1 : 1));
+}
+
+async function readLocal(dir: string): Promise<Entry[]> {
+    // Read in parallel with the listing; on failure only dot files count as hidden
+    const [dirents, hiddenNames] = await Promise.all([
+        fsp.readdir(dir, { withFileTypes: true }),
+        attributeProvider()
+            .hiddenNames(dir)
+            .catch(() => undefined),
+    ]);
+    return Promise.all(
+        dirents.map(async d => {
+            const full = path.join(dir, d.name);
+            let st: import('fs').Stats | undefined;
+            try {
+                st = await fsp.stat(full);
+            } catch {
+                // Broken link, locked system file, access denied - show it anyway
+            }
+            const isDir = st ? st.isDirectory() : d.isDirectory() || d.isSymbolicLink();
+            return {
+                name: d.name,
+                dir: isDir,
+                size: isDir ? undefined : st?.size,
+                mtime: st?.mtimeMs,
+                link: d.isSymbolicLink(),
+                hidden: d.name.startsWith('.') || !!hiddenNames?.has(d.name),
+            };
+        }),
+    );
+}
+
+async function readVirtual(dir: vscode.Uri): Promise<Entry[]> {
+    const items = await vscode.workspace.fs.readDirectory(dir);
+    return Promise.all(
+        items.map(async ([name, type]) => {
+            let st: vscode.FileStat | undefined;
+            try {
+                st = await vscode.workspace.fs.stat(vscode.Uri.joinPath(dir, name));
+            } catch {
+                // ignore
+            }
+            const isDir = (type & vscode.FileType.Directory) !== 0;
+            return {
+                name,
+                dir: isDir,
+                size: isDir ? undefined : st?.size,
+                mtime: st?.mtime,
+                link: (type & vscode.FileType.SymbolicLink) !== 0,
+                hidden: name.startsWith('.'),
+            };
+        }),
+    );
+}
+
+export interface DirItem {
+    name: string;
+    dir: boolean;
+    link: boolean;
+}
+
+/** Light-weight listing without stat calls (used by search). */
+export async function listDir(dir: vscode.Uri): Promise<DirItem[]> {
+    if (dir.scheme === 'file') {
+        const dirents = await fsp.readdir(dir.fsPath, { withFileTypes: true });
+        return dirents.map(d => ({ name: d.name, dir: d.isDirectory(), link: d.isSymbolicLink() }));
+    }
+    const items = await vscode.workspace.fs.readDirectory(dir);
+    return items.map(([name, type]) => ({
+        name,
+        dir: (type & vscode.FileType.Directory) !== 0,
+        link: (type & vscode.FileType.SymbolicLink) !== 0,
+    }));
+}
+
+export async function fileSize(uri: vscode.Uri): Promise<number> {
+    if (uri.scheme === 'file') {
+        return (await fsp.stat(uri.fsPath)).size;
+    }
+    return (await vscode.workspace.fs.stat(uri)).size;
+}
+
+export async function readBytes(uri: vscode.Uri): Promise<Buffer> {
+    if (uri.scheme === 'file') {
+        return fsp.readFile(uri.fsPath);
+    }
+    const bytes = await vscode.workspace.fs.readFile(uri);
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+export async function tryStat(uri: vscode.Uri): Promise<vscode.FileStat | undefined> {
+    try {
+        return await vscode.workspace.fs.stat(uri);
+    } catch {
+        return undefined;
+    }
+}
+
+export function isDirStat(st: vscode.FileStat): boolean {
+    return (st.type & vscode.FileType.Directory) !== 0;
+}

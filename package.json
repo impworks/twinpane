@@ -1,0 +1,371 @@
+{
+  "name": "twin-pane-commander",
+  "displayName": "Twin Pane Commander",
+  "description": "Keyboard-driven two-pane file manager in an editor tab (Far Manager / Norton Commander style).",
+  "version": "0.1.0",
+  "publisher": "local",
+  "private": true,
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "commands": [
+      {
+        "command": "twinPane.open",
+        "title": "Open File Manager",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.edit",
+        "title": "Open in Editor",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.createFile",
+        "title": "Create File",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.copy",
+        "title": "Copy",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.move",
+        "title": "Move",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.link",
+        "title": "Create Link",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.rename",
+        "title": "Rename",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.mkdir",
+        "title": "Create Folder",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.delete",
+        "title": "Delete",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.deletePermanently",
+        "title": "Delete Permanently",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.sources",
+        "title": "Choose Source",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.search",
+        "title": "Find Files",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.enterArchive",
+        "title": "Enter Archive / Folder",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.createArchive",
+        "title": "Create Archive",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.up",
+        "title": "Go Up",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.refresh",
+        "title": "Refresh",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.viewBrief",
+        "title": "Brief View",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.viewDetailed",
+        "title": "Detailed View",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.settings",
+        "title": "Settings",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.attributes",
+        "title": "File Attributes",
+        "category": "Twin Pane"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "twinPane.edit",
+        "key": "f4",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.createFile",
+        "key": "shift+f4",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.copy",
+        "key": "f5",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.move",
+        "key": "f6",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.link",
+        "key": "alt+f6",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.rename",
+        "key": "shift+f6",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.mkdir",
+        "key": "f7",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.delete",
+        "key": "f8",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.delete",
+        "key": "delete",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.deletePermanently",
+        "key": "shift+delete",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.deletePermanently",
+        "key": "shift+f8",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.sources",
+        "key": "alt+f1",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.search",
+        "key": "alt+f7",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.enterArchive",
+        "key": "ctrl+pagedown",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.createArchive",
+        "key": "shift+f1",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.up",
+        "key": "ctrl+pageup",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.refresh",
+        "key": "ctrl+r",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.up",
+        "key": "ctrl+up",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.viewBrief",
+        "key": "ctrl+1",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.viewDetailed",
+        "key": "ctrl+2",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.settings",
+        "key": "f9",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.attributes",
+        "key": "ctrl+a",
+        "mac": "cmd+a",
+        "when": "twinPane.focused"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "twinPane.edit",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.createFile",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.copy",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.move",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.rename",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.mkdir",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.delete",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.deletePermanently",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.sources",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.search",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.enterArchive",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.up",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.refresh",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.viewBrief",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.viewDetailed",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.link",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.createArchive",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.attributes",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Twin Pane Commander",
+      "properties": {
+        "twinPane.detailedView.showExtensionColumn": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show file extensions in a separate column in the detailed view."
+        },
+        "twinPane.detailedView.dateFormat": {
+          "type": "string",
+          "enum": [
+            "YYYY-MM-DD",
+            "YYYY-MM-DD HH:mm",
+            "YYYY-MM-DD HH:mm:ss"
+          ],
+          "default": "YYYY-MM-DD HH:mm",
+          "description": "Format of the Modified column in the detailed view."
+        },
+        "twinPane.view.showHiddenFiles": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show hidden files and folders: names starting with a dot, and on Windows also items with the hidden or system attribute."
+        },
+        "twinPane.integrations.sevenZipPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "Path of the 7-Zip console program (`7z.exe`, or `7zz` / `7za`). Empty: search the folders of `PATH`. Used for 7Z archives, for reading RAR archives without WinRAR, and for reading TAR.BZ2, TAR.XZ, ISO, CAB and other formats. The status is shown in **Twin Pane: Settings** (F9)."
+        },
+        "twinPane.integrations.rarPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "Path of the RAR console program (`rar.exe` from the WinRAR folder). Empty: search the folders of `PATH`. Needed to create and change RAR archives. The status is shown in **Twin Pane: Settings** (F9)."
+        }
+      }
+    },
+    "resourceLabelFormatters": [
+      {
+        "scheme": "archive",
+        "formatting": {
+          "label": "${path}",
+          "separator": "/",
+          "workspaceSuffix": "Archive"
+        }
+      }
+    ]
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -watch -p .",
+    "pretest": "npm run compile",
+    "test": "vscode-test"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^20.19.43",
+    "@types/vscode": "1.90.0",
+    "@vscode/test-cli": "^0.0.11",
+    "@vscode/test-electron": "^2.5.2",
+    "mocha": "^10.8.2",
+    "typescript": "^5.9.3"
+  }
+}
