@@ -290,6 +290,7 @@ describe('remote servers (SFTP)', function () {
             await h.select(1, 'pack');
             const back = await h.run(() => h.p.copyOrMove('copy'), { button: 'ok' });
             assert.strictEqual(back.length, 1, 'only the copy dialog');
+            assert.deepStrictEqual(h.errors(), []);
             assert.strictEqual(fs.statSync(path.join(mv, 'pack', 'large.bin')).size, 5000);
 
             // F4 on a large remote file asks first

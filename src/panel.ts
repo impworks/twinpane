@@ -1468,7 +1468,11 @@ export class FileManagerPanel {
         src: number,
         count: number,
     ): Promise<{ target: vscode.Uri; intoDir: boolean; exists: boolean }> {
-        const target = u.parseUserPath(input, this.paths[src]);
+        // Absolute paths ("/x", the default of the field) belong to the other pane's file system:
+        // "/tmp/x" typed while the source is on a server means the local folder if the other pane
+        // is local. Relative paths are relative to the source folder.
+        const base = /^[\\/]/.test(input.trim()) ? this.paths[1 - src] : this.paths[src];
+        const target = u.parseUserPath(input, base);
         const stat = await tryStat(target);
         const intoDir = stat ? isDirStat(stat) : count > 1 || /[\\/]$/.test(input);
         return { target, intoDir, exists: !!stat };
