@@ -13,7 +13,6 @@ import {
     createDirectoryAny,
     createLinks,
     deleteItems,
-    LargeFileAnswer,
     LINK_TYPE_LABELS,
     LINK_TYPES,
     LinkType,
@@ -97,7 +96,8 @@ interface PaneView {
 
 /**
  * A field is enabled only while the value of field `id` is (`in`) or is not (`notIn`) one of
- * the given values. Disabled fields have no value for other conditions.
+ * the given values. Disabled fields have no value for other conditions. With `show` instead
+ * of `when`, the field is also hidden while a condition is not met.
  */
 interface Condition {
     id: string;
@@ -124,6 +124,7 @@ type DialogField =
           /** Regular expression (case-insensitive) the value must match. */
           pattern?: string;
           when?: Condition[];
+          show?: Condition[];
           /** Replaces the extension when select `id` changes; `map` gives the extension per value. */
           extensionFrom?: { id: string; map: Record<string, string> };
           /** A button next to the input, e.g. "Browse..."; reported like status field actions. */
@@ -137,6 +138,7 @@ type DialogField =
           required?: boolean;
           placeholder?: string;
           when?: Condition[];
+          show?: Condition[];
       }
     | {
           kind: 'select';
@@ -160,12 +162,15 @@ type DialogField =
           disabled?: boolean;
           title?: string;
           when?: Condition[];
+          show?: Condition[];
           /** A button next to the checkbox, e.g. "Configure..." */
           button?: { label: string; disabled?: boolean; title?: string };
       }
     | { kind: 'message'; text: string; muted?: boolean; mono?: boolean; error?: boolean }
     | { kind: 'info'; rows: [string, string][] }
     | { kind: 'group'; label: string; fields: DialogField[]; columns?: number }
+    /** Fields side by side, labels above the inputs; `widths` are relative (e.g. [3, 1]). */
+    | { kind: 'row'; fields: DialogField[]; widths?: number[] }
     | {
           kind: 'tabs';
           tabs: { id: string; label: string; fields: DialogField[] }[];
@@ -216,7 +221,8 @@ interface ListField {
         state?: 'ok' | 'error' | 'busy';
     }[];
     itemActions: { id: string; label: string; title?: string }[];
-    actions: { id: string; label: string; title?: string }[];
+    /** With `menu`, the button opens a dropdown; a choice is reported as "action:choiceId". */
+    actions: { id: string; label: string; title?: string; menu?: { id: string; label: string }[] }[];
 }
 
 /**
@@ -237,13 +243,25 @@ interface StatusField {
     actions?: { id: string; label: string; title?: string }[];
 }
 
-/** Updates a field of an open dialog: a status or list field is replaced, a shortcuts field takes a path. */
-type DialogUpdate = StatusField | ListField | ShortcutsUpdate;
+/** The result line next to the footer button of a dialog (see DialogSpec.footer). */
+interface FooterUpdate {
+    kind: 'footer';
+    id: string;
+    state: 'ok' | 'error' | 'busy';
+    text: string;
+}
+
+/**
+ * Updates a field of an open dialog: a status or list field is replaced, a shortcuts field
+ * takes a path, the footer gets a result line.
+ */
+type DialogUpdate = StatusField | ListField | ShortcutsUpdate | FooterUpdate;
 
 /**
  * Runs an action of a field (status / list field button, "Browse..." of a text or shortcuts
- * field); `update` changes a field of the open dialog, `setValue` changes the value of an
- * input; `value` is sent along by some actions.
+ * field, the footer button); `update` changes a field of the open dialog, `setValue` changes
+ * the value of an input; `value` is sent along by some actions, `values` (all inputs, like
+ * DialogResult.values) by the footer button.
  */
 type DialogActionHandler = (
     field: string,
@@ -251,6 +269,7 @@ type DialogActionHandler = (
     update: (field: DialogUpdate) => void,
     setValue: (field: string, value: string) => void,
     value?: string,
+    values?: Record<string, string | boolean>,
 ) => Promise<void>;
 
 interface DialogSpec {
@@ -263,6 +282,12 @@ interface DialogSpec {
      */
     loading?: string;
     fields: DialogField[];
+    /**
+     * A button in the bottom left corner that keeps the dialog open, e.g. "Test". It is
+     * reported as action `id` of field `id`, with the current values; a FooterUpdate with the
+     * same id shows a result line next to it (the button is disabled while "busy").
+     */
+    footer?: { id: string; label: string; title?: string };
     /** The first button marked primary is triggered by Enter; Escape or id "cancel" cancels. */
     buttons: { id: string; label: string; primary?: boolean; danger?: boolean }[];
 }
@@ -301,6 +326,23 @@ const FILTER_FIELD: DialogField = {
 };
 
 type SearchLocation = 'subfolders' | 'current' | 'selected';
+
+/** A host key and the server it belongs to. */
+interface HostKeyOf {
+    host: string;
+    port: number;
+    hostKey?: string;
+}
+
+/** Same server: a different one has a different host key. */
+function sameHost(a: { host: string; port: number }, b: { host: string; port: number }): boolean {
+    return a.host.toLowerCase() === b.host.toLowerCase() && a.port === b.port;
+}
+
+/** The password or passphrase typed in the connection dialog; not trimmed (spaces can be part of it). */
+function typedSecret(values: Record<string, string | boolean>, auth: AuthMethod): string {
+    return String((auth === 'password' ? values.password : values.passphrase) ?? '');
+}
 
 // ----------------------------------------------------------- view settings
 
@@ -373,7 +415,7 @@ type Inbound =
     | { type: 'pickSource'; pane: number; index: number }
     | { type: 'command'; id: string }
     | { type: 'dialogResult'; id: number; result?: DialogResult }
-    | { type: 'dialogAction'; id: number; field: string; action: string; value?: string }
+    | { type: 'dialogAction'; id: number; field: string; action: string; value?: string; values?: Record<string, string | boolean> }
     /** Right Ctrl+N */
     | { type: 'openShortcut'; slot: number }
     /** Left Ctrl+Shift+N */
@@ -585,7 +627,13 @@ export class FileManagerPanel {
         pending.forEach(resolve => resolve(undefined));
     }
 
-    private async dialogAction(id: number, field: string, action: string, value?: string): Promise<void> {
+    private async dialogAction(
+        id: number,
+        field: string,
+        action: string,
+        value?: string,
+        values?: Record<string, string | boolean>,
+    ): Promise<void> {
         const handler = this.dialogActions.get(id);
         await handler?.(
             field,
@@ -601,6 +649,7 @@ export class FileManagerPanel {
                 }
             },
             value,
+            values,
         );
     }
 
@@ -646,7 +695,7 @@ export class FileManagerPanel {
 
     /** Text for the large file dialogs: where the limit comes from. */
     private largeFileNote(limit: number): string {
-        return `Files larger than ${formatBytes(limit)} are confirmed before they are transferred to or from a server. The limit can be changed in the settings (F9, Servers).`;
+        return `Files larger than ${formatBytes(limit)} are confirmed before they are downloaded from a server to be opened. Copying and moving never ask. The limit can be changed in the settings (F9, Servers).`;
     }
 
     /** Before a large file is downloaded to be opened (Enter, F4); true: go ahead. */
@@ -666,20 +715,6 @@ export class FileManagerPanel {
         });
         return !!r;
     }
-
-    private readonly askLarge = async (file: vscode.Uri, size: number): Promise<LargeFileAnswer | undefined> => {
-        const r = await this.dialog({
-            title: 'Large file',
-            fields: [
-                { kind: 'message', text: u.displayPath(file), mono: true },
-                { kind: 'info', rows: [['Size', formatBytes(size)]] },
-                { kind: 'message', text: this.largeFileNote(largeFileLimit()), muted: true },
-                { kind: 'checkbox', id: 'all', label: 'Apply to all remaining large files' },
-            ],
-            buttons: [{ id: 'transfer', label: 'Transfer', primary: true }, { id: 'skip', label: 'Skip' }, CANCEL],
-        });
-        return r ? { action: r.button === 'skip' ? 'skip' : 'transfer', all: r.values.all === true } : undefined;
-    };
 
     /** Questions while connecting to a server (see RemoteManager.connect). */
     private readonly remotePrompts: RemotePrompts = {
@@ -906,7 +941,13 @@ export class FileManagerPanel {
                 break;
             }
             case 'dialogAction':
-                await this.dialogAction(m.id, m.field, m.action, typeof m.value === 'string' ? m.value : undefined);
+                await this.dialogAction(
+                    m.id,
+                    m.field,
+                    m.action,
+                    typeof m.value === 'string' ? m.value : undefined,
+                    m.values && typeof m.values === 'object' ? m.values : undefined,
+                );
                 break;
             case 'openShortcut':
                 if (!this.modal) {
@@ -1229,7 +1270,7 @@ export class FileManagerPanel {
                                 sources,
                                 target,
                                 intoDir,
-                                { strategy, ask: this.askConflict, archives, confirmLarge: this.askLarge },
+                                { strategy, ask: this.askConflict, archives },
                                 progress,
                                 token,
                             );
@@ -1370,7 +1411,7 @@ export class FileManagerPanel {
                                 [src],
                                 dest,
                                 false,
-                                { strategy: 'ask', ask: this.askConflict, archives, confirmLarge: this.askLarge },
+                                { strategy: 'ask', ask: this.askConflict, archives },
                                 progress,
                                 token,
                             ),
@@ -1792,16 +1833,13 @@ export class FileManagerPanel {
                                     {
                                         kind: 'message',
                                         muted: true,
-                                        text:
-                                            'Connections to remote servers, shown in the Locations menu (Alt+F1). ' +
-                                            'Changes apply at once and to this computer only. Saved passwords are kept ' +
-                                            'in the keychain of the operating system.',
+                                        text: 'Connections to remote servers, selectable from the "Locations" menu.',
                                     },
                                     this.serverListField(tests),
                                     {
                                         kind: 'text',
                                         id: 'largeFiles',
-                                        label: 'Confirm transfers of files larger than (e.g. 1MB, 500KB; 0: never ask)',
+                                        label: 'Confirm opening files larger than (e.g. 1MB, 500KB; 0: never ask)',
                                         value: sizeSettingText(largeFileLimit()),
                                         required: true,
                                         mono: true,
@@ -1918,7 +1956,14 @@ export class FileManagerPanel {
                 { id: 'test', label: 'Test', title: 'Connect to the server and disconnect again' },
                 { id: 'delete', label: 'Delete...' },
             ],
-            actions: [{ id: 'add', label: 'Add...', title: 'Add a connection' }],
+            actions: [
+                {
+                    id: 'add',
+                    label: 'Add',
+                    title: 'Add a connection',
+                    menu: (Object.keys(CONNECTION_TYPES) as ConnectionType[]).map(t => ({ id: t, label: CONNECTION_TYPES[t].label })),
+                },
+            ],
         };
     }
 
@@ -1931,11 +1976,12 @@ export class FileManagerPanel {
         const [verb, id] = action.split(':');
         const conn = id ? store.get(id) : undefined;
         if (verb === 'add') {
-            await this.editConnection(undefined);
+            // "add:type", chosen in the dropdown of "Add"
+            await this.editConnection(id && id in CONNECTION_TYPES ? (id as ConnectionType) : 'ssh', undefined);
         } else if (!conn) {
             return;
         } else if (verb === 'edit') {
-            if (await this.editConnection(conn)) {
+            if (await this.editConnection(conn.type, conn)) {
                 tests.delete(conn.id);
             }
         } else if (verb === 'delete') {
@@ -1993,16 +2039,24 @@ export class FileManagerPanel {
     }
 
     /**
-     * Dialog to add (`existing` undefined) or change a connection; it is saved on OK.
-     * Returns whether it was saved.
+     * Dialog to add (`existing` undefined) or change a connection of `type`; it is saved on
+     * OK. Each type has its own dialog, as their settings differ. Returns whether it was saved.
      */
-    private async editConnection(existing: Connection | undefined): Promise<boolean> {
+    private async editConnection(type: ConnectionType, existing: Connection | undefined): Promise<boolean> {
+        switch (type) {
+            case 'ssh':
+                return this.editSshConnection(existing);
+        }
+    }
+
+    private async editSshConnection(existing: Connection | undefined): Promise<boolean> {
         const store = this.services.remote.store;
         const savedSecret = existing?.savePassword ? await store.hasSecret(existing.id) : false;
         const keepHint = 'Saved - leave empty to keep it';
+        /** The host key trusted while testing, saved with the connection if host and port stay. */
+        let tested: HostKeyOf | undefined;
         let values: Record<string, string | boolean> = {
             name: existing?.name ?? '',
-            type: existing?.type ?? 'ssh',
             host: existing?.host ?? '',
             port: String(existing?.port ?? CONNECTION_TYPES.ssh.defaultPort),
             user: existing?.user ?? '',
@@ -2013,60 +2067,67 @@ export class FileManagerPanel {
             password: '',
             passphrase: '',
         };
+        const isPassword: Condition[] = [{ id: 'auth', in: ['password'] }];
+        const isKey: Condition[] = [{ id: 'auth', in: ['key'] }];
         let error: string | undefined;
         for (;;) {
             const str = (k: string) => String(values[k] ?? '');
             const r = await this.dialog(
                 {
-                    title: existing ? `Edit connection "${existing.name}"` : 'Add connection',
+                    title: existing ? `Edit connection "${existing.name}"` : `Add ${CONNECTION_TYPES.ssh.label} connection`,
                     fields: [
                         ...(error ? [{ kind: 'message' as const, text: error, error: true }] : []),
                         { kind: 'text', id: 'name', label: 'Name (shown in Alt+F1)', value: str('name'), required: true },
-                        {
-                            kind: 'select',
-                            id: 'type',
-                            label: 'Type',
-                            value: str('type'),
-                            options: (Object.keys(CONNECTION_TYPES) as ConnectionType[]).map(t => ({ value: t, label: CONNECTION_TYPES[t].label })),
-                        },
                         {
                             kind: 'group',
                             label: 'Server',
                             fields: [
                                 {
-                                    kind: 'text',
-                                    id: 'host',
-                                    label: 'Host name or IP address',
-                                    value: str('host'),
-                                    required: true,
-                                    mono: true,
-                                    placeholder: 'server.example.com',
+                                    kind: 'row',
+                                    widths: [3, 1],
+                                    fields: [
+                                        {
+                                            kind: 'text',
+                                            id: 'host',
+                                            label: 'Host name or IP address',
+                                            value: str('host'),
+                                            required: true,
+                                            mono: true,
+                                            placeholder: 'server.example.com',
+                                        },
+                                        {
+                                            kind: 'text',
+                                            id: 'port',
+                                            label: 'Port',
+                                            value: str('port'),
+                                            required: true,
+                                            mono: true,
+                                            pattern: '^\\s*\\d{1,5}\\s*$',
+                                        },
+                                    ],
                                 },
-                                { kind: 'text', id: 'port', label: 'Port', value: str('port'), required: true, mono: true, pattern: '^\\s*\\d{1,5}\\s*$' },
                             ],
                         },
                         {
                             kind: 'group',
                             label: 'Authentication',
                             fields: [
-                                { kind: 'text', id: 'user', label: 'User name', value: str('user'), required: true, mono: true },
                                 {
-                                    kind: 'select',
-                                    id: 'auth',
-                                    label: 'Sign in with',
-                                    value: str('auth'),
-                                    options: [
-                                        { value: 'password', label: 'Password' },
-                                        { value: 'key', label: 'Private key' },
+                                    kind: 'row',
+                                    widths: [2, 1],
+                                    fields: [
+                                        { kind: 'text', id: 'user', label: 'Username', value: str('user'), required: true, mono: true },
+                                        {
+                                            kind: 'select',
+                                            id: 'auth',
+                                            label: 'Sign in with',
+                                            value: str('auth'),
+                                            options: [
+                                                { value: 'password', label: 'Password' },
+                                                { value: 'key', label: 'Private key' },
+                                            ],
+                                        },
                                     ],
-                                },
-                                {
-                                    kind: 'checkbox',
-                                    id: 'savePassword',
-                                    label: 'Save the password',
-                                    value: values.savePassword === true,
-                                    title: 'Otherwise it is asked for once per session',
-                                    when: [{ id: 'auth', in: ['password'] }],
                                 },
                                 {
                                     kind: 'password',
@@ -2074,10 +2135,15 @@ export class FileManagerPanel {
                                     label: 'Password',
                                     value: str('password'),
                                     placeholder: savedSecret && existing?.auth === 'password' ? keepHint : undefined,
-                                    when: [
-                                        { id: 'auth', in: ['password'] },
-                                        { id: 'savePassword', in: [true] },
-                                    ],
+                                    show: isPassword,
+                                },
+                                {
+                                    kind: 'checkbox',
+                                    id: 'savePassword',
+                                    label: 'Save password',
+                                    value: values.savePassword === true,
+                                    title: 'Otherwise it is asked for once per session',
+                                    show: isPassword,
                                 },
                                 {
                                     kind: 'text',
@@ -2088,15 +2154,7 @@ export class FileManagerPanel {
                                     mono: true,
                                     placeholder: '~/.ssh/id_ed25519',
                                     button: { id: 'browse', label: 'Browse...', title: 'Select the private key file' },
-                                    when: [{ id: 'auth', in: ['key'] }],
-                                },
-                                {
-                                    kind: 'checkbox',
-                                    id: 'savePassphrase',
-                                    label: 'Save the passphrase of the key',
-                                    value: values.savePassphrase === true,
-                                    title: 'Otherwise it is asked for once per session, if the key has one',
-                                    when: [{ id: 'auth', in: ['key'] }],
+                                    show: isKey,
                                 },
                                 {
                                     kind: 'password',
@@ -2104,17 +2162,38 @@ export class FileManagerPanel {
                                     label: 'Passphrase',
                                     value: str('passphrase'),
                                     placeholder: savedSecret && existing?.auth === 'key' ? keepHint : undefined,
-                                    when: [
-                                        { id: 'auth', in: ['key'] },
-                                        { id: 'savePassphrase', in: [true] },
-                                    ],
+                                    show: isKey,
+                                },
+                                {
+                                    kind: 'checkbox',
+                                    id: 'savePassphrase',
+                                    label: 'Save passphrase',
+                                    value: values.savePassphrase === true,
+                                    title: 'Otherwise it is asked for once per session, if the key has one',
+                                    show: isKey,
                                 },
                             ],
                         },
                     ],
+                    footer: { id: 'test', label: 'Test', title: 'Connect to the server with these settings and disconnect again' },
                     buttons: [{ id: 'ok', label: existing ? 'Save' : 'Add', primary: true }, CANCEL],
                 },
-                async (field, action, _update, setValue) => {
+                async (field, action, update, setValue, _value, current) => {
+                    if (field === 'test') {
+                        const show = (state: FooterUpdate['state'], text: string) => update({ kind: 'footer', id: 'test', state, text });
+                        show('busy', 'Connecting...');
+                        try {
+                            const { conn, secret } = await this.connectionForTest(current ?? {}, existing, savedSecret, tested);
+                            const home = await this.services.remote.testDraft(conn, secret, hostKey => {
+                                tested = { host: conn.host, port: conn.port, hostKey };
+                            });
+                            show('ok', `Connected. Home folder: ${home}`);
+                        } catch (e) {
+                            // A cancelled password prompt or host key question: no result
+                            show(e instanceof Cancelled ? 'ok' : 'error', e instanceof Cancelled ? '' : errorMessage(e));
+                        }
+                        return;
+                    }
                     if (field !== 'keyFile' || action !== 'browse') {
                         return;
                     }
@@ -2135,6 +2214,9 @@ export class FileManagerPanel {
             values = r.values;
             try {
                 const { conn, secret } = await this.connectionFromValues(values, existing, savedSecret);
+                if (tested && sameHost(tested, conn)) {
+                    conn.hostKey = tested.hostKey;
+                }
                 await store.save(conn, secret);
                 return true;
             } catch (e) {
@@ -2143,20 +2225,15 @@ export class FileManagerPanel {
         }
     }
 
-    /** Checks the values of the connection dialog; `secret`: see ConnectionStore.save. */
-    private async connectionFromValues(
+    /**
+     * The server part of the connection dialog, checked. `passphrase`: checked against the
+     * private key, if one is used.
+     */
+    private async serverFromValues(
         values: Record<string, string | boolean>,
-        existing: Connection | undefined,
-        savedSecret: boolean,
-    ): Promise<{ conn: Connection; secret: string | null | undefined }> {
+        passphrase: string | undefined,
+    ): Promise<Pick<Connection, 'host' | 'port' | 'user' | 'auth' | 'keyFile'>> {
         const str = (k: string) => String(values[k] ?? '').trim();
-        const store = this.services.remote.store;
-        const name = str('name');
-        const problem = store.nameProblem(name, existing?.id);
-        if (problem) {
-            throw new Error(problem);
-        }
-        const type: ConnectionType = str('type') in CONNECTION_TYPES ? (str('type') as ConnectionType) : 'ssh';
         const host = str('host');
         if (!host || /\s/.test(host)) {
             throw new Error('Enter the host name or IP address of the server, without spaces.');
@@ -2167,51 +2244,88 @@ export class FileManagerPanel {
         }
         const user = str('user');
         if (!user) {
-            throw new Error('Enter the user name.');
+            throw new Error('Enter the username.');
         }
         const auth: AuthMethod = values.auth === 'key' ? 'key' : 'password';
-        const savePassword = auth === 'password' ? values.savePassword === true : values.savePassphrase === true;
-        // Not trimmed: spaces can be part of a password
-        const typed = String((auth === 'password' ? values.password : values.passphrase) ?? '');
-        const sameAuth = existing?.auth === auth;
         let keyFile: string | undefined;
         if (auth === 'key') {
             keyFile = str('keyFile');
             if (!keyFile) {
                 throw new Error('Select the private key file.');
             }
-            const check = await checkKeyFile(keyFile, savePassword && typed ? typed : undefined);
-            if (check === 'wrong') {
+            if ((await checkKeyFile(keyFile, passphrase)) === 'wrong') {
                 throw new Error('The passphrase does not open the private key.');
             }
         }
+        return { host, port, user, auth, keyFile };
+    }
+
+    /** Checks the values of the connection dialog; `secret`: see ConnectionStore.save. */
+    private async connectionFromValues(
+        values: Record<string, string | boolean>,
+        existing: Connection | undefined,
+        savedSecret: boolean,
+    ): Promise<{ conn: Connection; secret: string | null | undefined }> {
+        const store = this.services.remote.store;
+        const name = String(values.name ?? '').trim();
+        const problem = store.nameProblem(name, existing?.id);
+        if (problem) {
+            throw new Error(problem);
+        }
+        const auth: AuthMethod = values.auth === 'key' ? 'key' : 'password';
+        const savePassword = auth === 'password' ? values.savePassword === true : values.savePassphrase === true;
+        const typed = typedSecret(values, auth);
+        const server = await this.serverFromValues(values, savePassword && typed ? typed : undefined);
 
         let secret: string | null | undefined;
         if (!savePassword) {
             secret = null;
         } else if (typed) {
             secret = typed;
-        } else if (savedSecret && sameAuth) {
+        } else if (savedSecret && existing?.auth === auth) {
             secret = undefined; // keep the saved one
         } else if (auth === 'password') {
-            throw new Error('Enter the password to save it, or clear "Save the password" to be asked when connecting.');
+            throw new Error('Enter the password to save it, or clear "Save password" to be asked when connecting.');
         } else {
             secret = null; // a key without passphrase
         }
 
-        // A different server has a different key
-        const sameServer = existing && existing.host.toLowerCase() === host.toLowerCase() && existing.port === port;
         const conn: Connection = {
             id: existing?.id ?? ConnectionStore.newId(),
             name,
-            type,
-            host,
-            port,
-            user,
-            auth,
-            keyFile,
+            type: 'ssh',
+            ...server,
             savePassword: savePassword && secret !== null,
-            hostKey: sameServer ? existing.hostKey : undefined,
+            // A different server has a different key
+            hostKey: existing && sameHost(existing, server) ? existing.hostKey : undefined,
+        };
+        return { conn, secret };
+    }
+
+    /**
+     * The connection tried by "Test" in the connection dialog, and the password or passphrase
+     * to try first: the typed one (saved or not), else the saved one. The name is not checked.
+     */
+    private async connectionForTest(
+        values: Record<string, string | boolean>,
+        existing: Connection | undefined,
+        savedSecret: boolean,
+        tested: HostKeyOf | undefined,
+    ): Promise<{ conn: Connection; secret: string | undefined }> {
+        const auth: AuthMethod = values.auth === 'key' ? 'key' : 'password';
+        let secret: string | undefined = typedSecret(values, auth) || undefined;
+        const server = await this.serverFromValues(values, secret);
+        if (secret === undefined && existing && savedSecret && existing.auth === auth) {
+            secret = await this.services.remote.store.getSecret(existing.id);
+        }
+        const known = [tested, existing].find(k => k && sameHost(k, server));
+        const conn: Connection = {
+            id: existing?.id ?? 'test',
+            name: String(values.name ?? '').trim() || server.host,
+            type: 'ssh',
+            ...server,
+            savePassword: false,
+            hostKey: known?.hostKey,
         };
         return { conn, secret };
     }

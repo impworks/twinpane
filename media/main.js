@@ -927,17 +927,18 @@
     /**
      * @typedef {{ button: string, values: Record<string, string | boolean> }} DialogResult
      * @typedef {{ title: string, wide?: boolean, loading?: string, fields: any[],
+     *   footer?: { id: string, label: string, title?: string },
      *   buttons: { id: string, label: string, primary?: boolean, danger?: boolean }[] }} DialogSpec
      */
 
     /**
      * @typedef {HTMLInputElement | HTMLSelectElement} DialogInput
      * @typedef {{ id: string, in?: (string | boolean)[], notIn?: (string | boolean)[] }} Condition
-     * @typedef {{ input: DialogInput, wrap: HTMLElement, when?: Condition[], allowed?: { id: string, map: Record<string, string[]> },
+     * @typedef {{ input: DialogInput, wrap: HTMLElement, when?: Condition[], show?: Condition[], allowed?: { id: string, map: Record<string, string[]> },
      *   extensionFrom?: { id: string, map: Record<string, string> }, last?: string }} DialogRule
      * @typedef {{ spec: DialogSpec, onDone: (r: DialogResult | undefined) => void, inputs: Map<string, DialogInput>,
      *   required: Set<string>, patterns: Map<string, RegExp>, rules: DialogRule[], box: HTMLElement,
-     *   onAction?: (field: string, action: string, value?: string) => void,
+     *   onAction?: (field: string, action: string, value?: string, values?: Record<string, string | boolean>) => void,
      *   updaters: Map<string, (update: any) => void>, values: Map<string, () => string>,
      *   validators: (() => boolean)[], afterShow?: (() => void)[], hostId?: number,
      *   returnFocus?: Element | null }} OpenDialog
@@ -1061,10 +1062,74 @@
         parts.push(list);
         if (f.actions?.length) {
             const bar = el('div', 'list-actions');
-            for (const a of f.actions) bar.append(button(a, a.id, false));
+            for (const a of f.actions) bar.append(a.menu?.length ? menuButton(f, a, d) : button(a, a.id, false));
             parts.push(bar);
         }
         wrap.replaceChildren(...parts);
+    }
+
+    /**
+     * A list button with a dropdown (e.g. "Add" with the connection types); a choice is
+     * reported as "action:choiceId". Arrow keys move in the menu, Escape closes it.
+     * @param {any} f @param {any} a @param {OpenDialog} d
+     */
+    function menuButton(f, a, d) {
+        const wrap = el('span', 'menu-button');
+        const toggle = /** @type {HTMLButtonElement} */ (el('button', 'secondary small', a.label + ' \u25BE'));
+        toggle.type = 'button';
+        if (a.title) toggle.title = a.title;
+        toggle.dataset.action = a.id;
+        toggle.setAttribute('aria-haspopup', 'menu');
+        toggle.setAttribute('aria-expanded', 'false');
+        const menu = el('div', 'menu');
+        menu.setAttribute('role', 'menu');
+        menu.hidden = true;
+        const items = /** @type {HTMLButtonElement[]} */ (
+            a.menu.map((/** @type {{ id: string, label: string }} */ m) => {
+                const b = /** @type {HTMLButtonElement} */ (el('button', 'menu-item', m.label));
+                b.type = 'button';
+                b.setAttribute('role', 'menuitem');
+                b.dataset.action = `${a.id}:${m.id}`;
+                b.addEventListener('click', () => {
+                    show(false);
+                    toggle.focus();
+                    d.onAction?.(f.id, `${a.id}:${m.id}`);
+                });
+                return b;
+            })
+        );
+        menu.append(...items);
+        /** @param {boolean} open */
+        const show = open => {
+            menu.hidden = !open;
+            toggle.setAttribute('aria-expanded', String(open));
+            if (open) items[0]?.focus();
+        };
+        toggle.addEventListener('click', () => show(menu.hidden));
+        menu.addEventListener('keydown', e => {
+            const i = items.indexOf(/** @type {HTMLButtonElement} */ (e.target));
+            let next = -1;
+            if (e.key === 'ArrowDown') next = (i + 1) % items.length;
+            else if (e.key === 'ArrowUp') next = (i - 1 + items.length) % items.length;
+            else if (e.key === 'Home') next = 0;
+            else if (e.key === 'End') next = items.length - 1;
+            else if (e.key === 'Escape') {
+                // Closes the menu only, not the dialog
+                e.preventDefault();
+                e.stopPropagation();
+                show(false);
+                toggle.focus();
+                return;
+            } else return;
+            e.preventDefault();
+            items[next].focus();
+        });
+        // Closes when the focus leaves it (Tab, a click elsewhere)
+        wrap.addEventListener('focusout', e => {
+            if (!wrap.contains(/** @type {Node | null} */ (e.relatedTarget))) show(false);
+        });
+        wrap.append(toggle, menu);
+        return wrap;
     }
 
     /** @param {HTMLElement} wrap @param {string} uid @param {string | undefined} text */
@@ -1084,8 +1149,8 @@
             const uid = `dlg-${++dialogSeq}`;
             /** @param {DialogInput} input @param {HTMLElement} wrap */
             const rule = (input, wrap) => {
-                if (f.when || f.allowed || f.extensionFrom) {
-                    d.rules.push({ input, wrap, when: f.when, allowed: f.allowed, extensionFrom: f.extensionFrom });
+                if (f.when || f.show || f.allowed || f.extensionFrom) {
+                    d.rules.push({ input, wrap, when: f.when, show: f.show, allowed: f.allowed, extensionFrom: f.extensionFrom });
                 }
             };
             switch (f.kind) {
@@ -1232,6 +1297,15 @@
                     group.append(el('legend', '', f.label));
                     buildFields(f.fields, group, d, afterShow);
                     parent.append(group);
+                    break;
+                }
+                case 'row': {
+                    // Side by side, with relative widths
+                    const row = el('div', 'field-row');
+                    const widths = f.widths ?? f.fields.map(() => 1);
+                    row.style.gridTemplateColumns = widths.map((/** @type {number} */ w) => `minmax(0, ${w}fr)`).join(' ');
+                    buildFields(f.fields, row, d, afterShow);
+                    parent.append(row);
                     break;
                 }
                 case 'tabs': {
@@ -1556,12 +1630,16 @@
                         if (first) input.value = first.value;
                     }
                 }
-                let enabled = (r.when ?? []).every(c => {
+                /** @param {Condition} c */
+                const met = c => {
                     const v = inputValue(d.inputs.get(c.id));
                     if (c.in && !c.in.includes(/** @type {any} */ (v))) return false;
                     if (c.notIn && (v === undefined || c.notIn.includes(v))) return false;
                     return true;
-                });
+                };
+                const shown = (r.show ?? []).every(met);
+                r.wrap.hidden = !shown;
+                let enabled = shown && (r.when ?? []).every(met);
                 // A dropdown with nothing to choose from is disabled as well
                 if (input instanceof HTMLSelectElement && [...input.options].filter(o => !o.disabled).length < 2) enabled = false;
                 input.disabled = !enabled;
@@ -1586,7 +1664,7 @@
      * Shows a modal dialog. Enter triggers the primary button, Escape cancels.
      * `onAction` gets clicks on field buttons (status fields, "Browse..."), which keep the dialog open.
      * @param {DialogSpec & { wide?: boolean }} spec @param {(r: DialogResult | undefined) => void} onDone
-     * @param {(field: string, action: string, value?: string) => void} [onAction]
+     * @param {(field: string, action: string, value?: string, values?: Record<string, string | boolean>) => void} [onAction]
      * @param {number} [hostId] Id of a dialog opened by the host.
      */
     function openDialog(spec, onDone, onAction, hostId) {
@@ -1661,6 +1739,7 @@
         body.addEventListener('change', () => applyRules(d));
 
         const buttons = el('div', 'buttons');
+        if (spec.footer) buttons.append(buildFooter(d, spec.footer));
         if (spec.loading) {
             buttons.append(el('span', 'loading', spec.loading));
             for (const input of body.querySelectorAll('input, select, button')) {
@@ -1680,6 +1759,56 @@
         }
         box.append(buttons);
         d.afterShow = afterShow;
+    }
+
+    /**
+     * The button in the bottom left corner (see DialogSpec.footer in src/panel.ts) and its
+     * result line, set by a "footer" update of the host.
+     * @param {OpenDialog} d @param {{ id: string, label: string, title?: string }} footer
+     */
+    function buildFooter(d, footer) {
+        const wrap = el('div', 'footer');
+        const b = /** @type {HTMLButtonElement} */ (el('button', 'secondary', footer.label));
+        b.type = 'button';
+        b.dataset.action = footer.id;
+        b.disabled = !!d.spec.loading;
+        if (footer.title) b.title = footer.title;
+        // Not disabled while busy: it keeps the focus, so Enter does not reach the primary button
+        let busy = false;
+        b.addEventListener('click', () => {
+            if (busy) return;
+            const values = inputValues(d);
+            for (const [id, value] of d.values) values[id] = value();
+            d.onAction?.(footer.id, footer.id, undefined, values);
+        });
+        const state = el('div', 'status-state footer-state');
+        state.hidden = true;
+        wrap.append(b, state);
+        d.updaters.set(footer.id, (/** @type {{ state: string, text: string }} */ u) => {
+            busy = u.state === 'busy';
+            b.classList.toggle('busy', busy);
+            b.setAttribute('aria-disabled', String(busy));
+            state.className = `status-state footer-state ${u.state}`;
+            state.replaceChildren(el('span', 'dot'), el('span', '', u.text));
+            state.title = u.text;
+            state.hidden = !u.text;
+        });
+        return wrap;
+    }
+
+    /** Values of all inputs, as in DialogResult. @param {OpenDialog} d */
+    function inputValues(d) {
+        /** @type {Record<string, string | boolean>} */
+        const values = {};
+        for (const [id, input] of d.inputs) {
+            values[id] =
+                input instanceof HTMLInputElement && input.type === 'checkbox'
+                    ? input.indeterminate
+                        ? 'mixed'
+                        : input.checked
+                    : input.value;
+        }
+        return values;
     }
 
     /** Focuses the first editable text field, else the primary button. @param {OpenDialog} d */
@@ -1707,16 +1836,7 @@
         // Enter while the data is still loading
         if (button && button !== 'cancel' && d.spec.loading) return;
         if (button && button !== 'cancel') {
-            /** @type {Record<string, string | boolean>} */
-            const values = {};
-            for (const [id, input] of d.inputs) {
-                values[id] =
-                    input instanceof HTMLInputElement && input.type === 'checkbox'
-                        ? input.indeterminate
-                            ? 'mixed'
-                            : input.checked
-                        : input.value;
-            }
+            const values = inputValues(d);
             // Disabled fields are neither required nor validated
             for (const [id, input] of d.inputs) {
                 if (input.disabled) continue;
@@ -1887,7 +2007,7 @@
                 openDialog(
                     m.spec,
                     result => vscode.postMessage({ type: 'dialogResult', id, result }),
-                    (field, action, value) => vscode.postMessage({ type: 'dialogAction', id, field, action, value }),
+                    (field, action, value, values) => vscode.postMessage({ type: 'dialogAction', id, field, action, value, values }),
                     id,
                 );
                 break;

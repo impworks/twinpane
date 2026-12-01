@@ -131,9 +131,10 @@ example); in a pane on a server, `/path` is absolute on that server.
   asks whether to trust it; a changed key is reported and refused unless confirmed.
 - Connections are stored on this computer only (not synchronized).
 - Copying and moving work between the server and local folders, archives and other servers,
-  and keep modification times. Files are transferred in one piece, so files larger than
-  `twinPane.remote.confirmFilesLargerThan` (1 MB by default) are confirmed first; "Find files"
-  leaves them out when searching for text on a server.
+  and keep modification times, without asking about large files. Files that would be
+  downloaded implicitly - opened with Enter or F4 - are confirmed first if they are larger than
+  `twinPane.remote.confirmFilesLargerThan` (1 MB by default); "Find files" leaves them out when
+  searching for text on a server.
 - F4 opens a file from the server in an editor tab and saves it back. Enter downloads it to a
   temporary folder and opens it with the system's default application.
 - Not available on servers yet: file attributes (Ctrl+A), links (Alt+F6), entering archives.
@@ -146,7 +147,8 @@ example); in a pane on a server, `/path` is absolute on that server.
   executable; empty means search `PATH`. Machine-specific, so not synchronized. Easiest to set with
   "Select..." in the settings dialog (F9), which also shows the found version.
 - `twinPane.remote.confirmFilesLargerThan` - files above this size (bytes) are confirmed before
-  they are transferred to or from a server; `0` never asks. Also in the settings dialog (F9).
+  they are downloaded from a server to be opened (copying and moving never ask); `0` never asks.
+  Also in the settings dialog (F9).
 
 View mode and sort order are remembered per pane. File icons come from the active VS Code
 file icon theme; built-in icons are used for themes without folder icons (Seti) or when no

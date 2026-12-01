@@ -190,6 +190,21 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
         }
     }
 
+    /**
+     * Like `test`, for the values of the connection dialog before they are saved: nothing is
+     * stored. `secret`: the password or passphrase to try first (asked for if it is missing
+     * or wrong). `onHostKey` gets a host key the user trusted on the way, also if the test
+     * fails later, so it can be saved with the connection. Returns the home folder.
+     */
+    async testDraft(conn: Connection, secret: string | undefined, onHostKey: (fingerprint: string) => void): Promise<string> {
+        const s = await this.connect({ ...conn }, { secret, onHostKey });
+        try {
+            return await s.realpath('.');
+        } finally {
+            s.close();
+        }
+    }
+
     private async session(id: string): Promise<SftpSession> {
         const failure = this.failures.get(id);
         if (failure) {
@@ -233,13 +248,22 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
         }
     }
 
-    /** Opens a session, asking for the password / passphrase and the host key as needed. */
-    private async connect(conn: Connection): Promise<SftpSession> {
+    /**
+     * Opens a session, asking for the password / passphrase and the host key as needed. With
+     * `draft` (see testDraft), nothing is read from or written to the store; a newly trusted
+     * host key is reported to `onHostKey`.
+     */
+    private async connect(
+        conn: Connection,
+        draft?: { secret: string | undefined; onHostKey: (fingerprint: string) => void },
+    ): Promise<SftpSession> {
         const prompts = this.prompts ?? fallbackPrompts;
-        let secret = this.entered.get(conn.id) ?? (conn.savePassword ? await this.store.getSecret(conn.id) : undefined);
+        let secret = draft
+            ? draft.secret
+            : (this.entered.get(conn.id) ?? (conn.savePassword ? await this.store.getSecret(conn.id) : undefined));
         let asked = false;
         let wrong = false;
-        let trusted = this.store.get(conn.id)?.hostKey ?? conn.hostKey;
+        let trusted = draft ? conn.hostKey : (this.store.get(conn.id)?.hostKey ?? conn.hostKey);
         const ask = async (what: 'password' | 'passphrase') => {
             const answer = await prompts.secret(conn, what, wrong);
             if (answer === undefined) {
@@ -285,7 +309,7 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
                     passphrase: keyData ? secret || undefined : undefined,
                     acceptHostKey: key => key.fingerprint === trusted,
                 });
-                if (asked && secret !== undefined) {
+                if (asked && secret !== undefined && !draft) {
                     this.entered.set(conn.id, secret);
                     await this.store.setSecret(conn.id, secret);
                 }
@@ -296,7 +320,11 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
                         throw new Cancelled();
                     }
                     trusted = e.key.fingerprint;
-                    await this.store.setHostKey(conn.id, trusted);
+                    if (draft) {
+                        draft.onHostKey(trusted);
+                    } else {
+                        await this.store.setHostKey(conn.id, trusted);
+                    }
                     continue;
                 }
                 if (e instanceof AuthenticationError && !keyData) {

@@ -445,7 +445,7 @@
           "type": "number",
           "default": 1048576,
           "minimum": 0,
-          "markdownDescription": "Files larger than this many bytes are confirmed before they are copied, moved or opened to or from a remote server. `0`: never ask. Server connections are managed in **Twin Pane: Settings** (F9)."
+          "markdownDescription": "Files larger than this many bytes are confirmed before they are downloaded from a remote server to be opened (Enter, F4). Copying and moving never ask. `0`: never ask. Server connections are managed in **Twin Pane: Settings** (F9)."
         }
       }
     },

@@ -7,7 +7,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { utils } from 'ssh2';
 import { makeTempDir, readTree, writeTree } from '../helpers';
-import { field, PanelHarness, until } from '../panel/harness';
+import { dialogDefaults, field, PanelHarness, until } from '../panel/harness';
 import { startServer, TestServer } from './sftpServer';
 import { Connection, ConnectionStore } from '../../remote/connections';
 import type { RemoteManager } from '../../remote/manager';
@@ -269,7 +269,7 @@ describe('remote servers (SFTP)', function () {
             await h.p.navigate(0, vscode.Uri.file(local.dir));
         });
 
-        it('large files are confirmed; Skip keeps them in place when moving', async () => {
+        it('large files are confirmed when opened, not when copied or moved', async () => {
             await vscode.workspace.getConfiguration('twinPane.remote').update('confirmFilesLargerThan', 1000, vscode.ConfigurationTarget.Global);
             const conn = await addConn();
             const mv = path.join(local.dir, 'mv');
@@ -278,16 +278,19 @@ describe('remote servers (SFTP)', function () {
             await h.p.navigate(1, remoteUri(conn.id, '/home'));
 
             await h.select(0, 'pack');
-            const ds = await h.run(() => h.p.copyOrMove('move'), { button: 'ok' }, { button: 'skip' });
+            const ds = await h.run(() => h.p.copyOrMove('move'), { button: 'ok' });
+            assert.strictEqual(ds.length, 1, 'only the move dialog');
             assert.strictEqual(field(ds[0].spec, 'target').value, `${conn.name}:/home`);
-            assert.strictEqual(ds[1].spec.title, 'Large file');
-            assert.deepStrictEqual(await readTree(onServer('pack')), ['small.txt']);
-            assert.deepStrictEqual(await readTree(mv), ['pack/', 'pack/large.bin'], 'the skipped file and its folder stay');
-
-            await h.select(0, 'pack');
-            // Only large.bin is left after the move
-            await h.run(() => h.p.copyOrMove('copy'), { button: 'ok' }, { button: 'transfer' });
+            assert.deepStrictEqual(await readTree(onServer('pack')), ['large.bin', 'small.txt']);
             assert.strictEqual(fs.statSync(onServer('pack', 'large.bin')).size, 5000);
+            assert.deepStrictEqual(await readTree(mv), [], 'moved completely');
+
+            // And back from the server
+            await h.p.navigate(1, remoteUri(conn.id, '/home'));
+            await h.select(1, 'pack');
+            const back = await h.run(() => h.p.copyOrMove('copy'), { button: 'ok' });
+            assert.strictEqual(back.length, 1, 'only the copy dialog');
+            assert.strictEqual(fs.statSync(path.join(mv, 'pack', 'large.bin')).size, 5000);
 
             // F4 on a large remote file asks first
             await h.p.navigate(1, remoteUri(conn.id, '/home/pack'));
@@ -313,8 +316,14 @@ describe('remote servers (SFTP)', function () {
                 await done;
             };
 
-            await action('add', async add => {
-                assert.strictEqual(add.spec.title, 'Add connection');
+            assert.deepStrictEqual(
+                field(d.spec, 'servers').actions[0].menu.map((m: any) => m.id),
+                ['ssh'],
+                '"Add" asks for the connection type',
+            );
+            await action('add:ssh', async add => {
+                assert.strictEqual(add.spec.title, 'Add SSH (SFTP) connection');
+                assert.ok(!JSON.stringify(add.spec.fields).includes('"id":"type"'), 'no type dropdown');
                 await h.answer(add, 'ok', { name: 'added', host: '127.0.0.1', port: String(server.port), user: USER, password: PASSWORD });
             });
             const conn = store.list().find(c => c.name === 'added');
@@ -323,7 +332,7 @@ describe('remote servers (SFTP)', function () {
             assert.deepStrictEqual(lastUpdate().field.items.map((i: any) => i.label), ['added']);
 
             // The same name again: the dialog comes back with the problem
-            await action('add', async add => {
+            await action('add:ssh', async add => {
                 await h.answer(add, 'ok', { name: 'ADDED', host: 'h', user: 'u', password: 'p' });
                 const again = await h.nextDialog();
                 assert.ok(JSON.stringify(again.spec.fields).includes('already exists'));
@@ -350,7 +359,7 @@ describe('remote servers (SFTP)', function () {
         it('settings: a key file that cannot be read is reported', async () => {
             const settings = h.p.settings();
             const d = await h.nextDialog();
-            const done = h.send({ type: 'dialogAction', id: d.id, field: 'servers', action: 'add' });
+            const done = h.send({ type: 'dialogAction', id: d.id, field: 'servers', action: 'add:ssh' });
             const add = await h.nextDialog();
             await h.answer(add, 'ok', {
                 name: 'keyed',
@@ -367,6 +376,43 @@ describe('remote servers (SFTP)', function () {
             await h.cancel(d);
             await settings;
             assert.deepStrictEqual(store.list(), []);
+        });
+    });
+
+    describe('connection dialog', () => {
+        it('"Test" connects with the entered values before they are saved', async () => {
+            const settings = h.p.settings();
+            const d = await h.nextDialog();
+            const adding = h.send({ type: 'dialogAction', id: d.id, field: 'servers', action: 'add:ssh' });
+            const add = await h.nextDialog();
+            assert.strictEqual(add.spec.footer.id, 'test');
+            const footer = () => h.posted.filter(m => m.type === 'dialogUpdate' && m.id === add.id && m.field.kind === 'footer').pop()?.field;
+            const values = (extra: Record<string, string | boolean>) => ({ ...dialogDefaults(add.spec.fields), ...extra });
+            const entered = { host: '127.0.0.1', port: String(server.port), user: USER };
+
+            // Wrong password, unsaved: asked for again, cancelled - no result
+            const wrong = h.send({ type: 'dialogAction', id: add.id, field: 'test', action: 'test', values: values({ ...entered, password: 'nope' }) });
+            const hostKey = await h.nextDialog();
+            assert.strictEqual(hostKey.spec.title, 'Unknown host key');
+            await h.answer(hostKey, 'trust');
+            await h.cancel(await h.nextDialog());
+            await wrong;
+            assert.strictEqual(footer().text, '');
+
+            // The host key trusted above is not asked for again
+            await h.send({ type: 'dialogAction', id: add.id, field: 'test', action: 'test', values: values({ ...entered, password: PASSWORD }) });
+            assert.strictEqual(footer().state, 'ok', footer().text);
+            assert.strictEqual(footer().text, 'Connected. Home folder: /home');
+            assert.deepStrictEqual(store.list(), [], 'nothing saved by the test');
+
+            await h.answer(add, 'ok', { name: 'tested', ...entered, password: PASSWORD });
+            await adding;
+            const conn = store.list().find(c => c.name === 'tested');
+            assert.ok(conn, 'saved');
+            assert.strictEqual(conn.hostKey, fingerprint, 'the host key trusted while testing is saved');
+            await h.cancel(d);
+            await settings;
+            await store.remove(conn.id);
         });
     });
 

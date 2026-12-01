@@ -995,3 +995,99 @@ body {
     display: flex;
     gap: 6px;
 }
+
+/* Fields hidden by their conditions ("show"); .field sets a display of its own */
+.dialog .field[hidden] {
+    display: none;
+}
+
+/* Fields side by side, labels above the inputs (e.g. host and port) */
+.dialog .field-row {
+    display: grid;
+    column-gap: 10px;
+    align-items: end;
+}
+
+.dialog .field-row > .field.inline {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+}
+
+.dialog .field-row > .field.inline .label {
+    min-width: 0;
+}
+
+.dialog .field-row select {
+    flex: none;
+}
+
+/* Button with a dropdown, e.g. "Add" with the connection types */
+.dialog .menu-button {
+    position: relative;
+    display: inline-flex;
+}
+
+.dialog .menu-button .menu {
+    position: absolute;
+    top: calc(100% + 2px);
+    left: 0;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 100%;
+    padding: 4px 0;
+    background: var(--vscode-menu-background, var(--vscode-editorWidget-background));
+    border: 1px solid var(--vscode-menu-border, var(--vscode-widget-border, var(--border)));
+    border-radius: 4px;
+    box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.36));
+}
+
+.dialog .menu-button .menu[hidden] {
+    display: none;
+}
+
+.dialog button.menu-item {
+    padding: 3px 14px;
+    text-align: left;
+    white-space: nowrap;
+    color: var(--vscode-menu-foreground, var(--vscode-foreground));
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    outline: none;
+}
+
+.dialog button.menu-item:hover,
+.dialog button.menu-item:focus {
+    color: var(--vscode-menu-selectionForeground, var(--cursor-fg));
+    background: var(--vscode-menu-selectionBackground, var(--cursor-bg));
+}
+
+/* Button in the bottom left corner (e.g. "Test") with its result line */
+.dialog .buttons .footer {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 1 1 auto;
+    min-width: 0;
+    margin-right: auto;
+}
+
+.dialog .footer-state {
+    min-width: 0;
+    margin-top: 0;
+}
+
+.dialog .footer-state > span:last-child {
+    overflow-wrap: anywhere;
+}
+
+.dialog .footer-state[hidden] {
+    display: none;
+}
+
+.dialog button.busy {
+    opacity: 0.5;
+    cursor: default;
+}

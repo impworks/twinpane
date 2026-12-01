@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as u from './uriUtil';
-import { fsExtension, isDirStat, isRemote, largeFileLimit, readBytes, tryStat } from './fsx';
+import { fsExtension, isDirStat, isRemote, readBytes, tryStat } from './fsx';
 import { Cancelled } from './util';
 import { sameRemote } from './remote/uri';
 import * as fsp from 'fs/promises';
@@ -34,17 +34,6 @@ export interface TransferOptions {
     ask(conflict: ConflictInfo): Promise<ConflictAnswer | undefined>;
     /** Needed when archives are involved; the transfer should run inside archives.batch(). */
     archives?: ArchiveManager;
-    /**
-     * Called before a file above largeFileLimit() goes to or from a remote server; undefined
-     * cancels the whole operation. Without it, large files are transferred without asking.
-     */
-    confirmLarge?(file: vscode.Uri, size: number): Promise<LargeFileAnswer | undefined>;
-}
-
-export interface LargeFileAnswer {
-    action: 'transfer' | 'skip';
-    /** Use the same action for all remaining large files. */
-    all: boolean;
 }
 
 export interface TransferResult {
@@ -154,11 +143,6 @@ async function deleteAny(uri: vscode.Uri, recursive: boolean, archives?: Archive
 interface TreeCopy {
     archives: ArchiveManager | undefined;
     token: vscode.CancellationToken;
-    /** Whether a file of this size may be copied; false skips it. */
-    allow(file: vscode.Uri, size: number): Promise<boolean>;
-    /** Sources copied completely, children before their folder. */
-    copied: vscode.Uri[];
-    skipped: number;
 }
 
 /**
@@ -168,34 +152,23 @@ interface TreeCopy {
 async function copyTree(src: vscode.Uri, dest: vscode.Uri, overwrite: boolean, t: TreeCopy): Promise<void> {
     if (isArchiveUri(src) && isArchiveUri(dest)) {
         await needArchives(t.archives).copy(src, dest, { overwrite });
-        t.copied.push(src);
         return;
     }
     const st = await vscode.workspace.fs.stat(src);
     const isDir = isDirStat(st);
-    // Before the target is replaced, so a skipped file leaves it as it is
-    if (!isDir && !(await t.allow(src, st.size))) {
-        t.skipped++;
-        return;
-    }
     if (overwrite && (await tryStat(dest))) {
         await deleteAny(dest, true, t.archives);
     }
     if (isDir) {
         await createDirectoryAny(dest, t.archives);
-        const before = t.skipped;
         for (const [name] of await vscode.workspace.fs.readDirectory(src)) {
             if (t.token.isCancellationRequested) {
                 throw new Cancelled();
             }
             await copyTree(vscode.Uri.joinPath(src, name), vscode.Uri.joinPath(dest, name), false, t);
         }
-        if (t.skipped === before) {
-            t.copied.push(src);
-        }
     } else {
         await writeWithTime(dest, await readAny(src, t.archives), st.mtime, t.archives);
-        t.copied.push(src);
     }
 }
 
@@ -237,25 +210,6 @@ export async function transfer(
             strategy = answer.action;
         }
         return answer.action;
-    };
-
-    const limit = largeFileLimit();
-    let largeAll: LargeFileAnswer['action'] | undefined;
-    const allowLarge = async (file: vscode.Uri, size: number, remote: boolean): Promise<boolean> => {
-        if (!remote || !limit || size <= limit || !options.confirmLarge) {
-            return true;
-        }
-        if (largeAll) {
-            return largeAll === 'transfer';
-        }
-        const answer = await options.confirmLarge(file, size);
-        if (!answer) {
-            throw new Cancelled();
-        }
-        if (answer.all) {
-            largeAll = answer.action;
-        }
-        return answer.action === 'transfer';
     };
 
     const one = async (src: vscode.Uri, dest: vscode.Uri): Promise<void> => {
@@ -320,27 +274,9 @@ export async function transfer(
         } else if (kind === 'move' && sameArchive(src, dest)) {
             await needArchives(options.archives).rename(src, dest, { overwrite });
         } else {
-            const tree: TreeCopy = {
-                archives: options.archives,
-                token,
-                allow: (file, size) => allowLarge(file, size, remote),
-                copied: [],
-                skipped: 0,
-            };
-            await copyTree(src, dest, overwrite, tree);
-            result.skipped += tree.skipped;
-            if (!tree.copied.length) {
-                return; // a single file that was skipped
-            }
+            await copyTree(src, dest, overwrite, { archives: options.archives, token });
             if (kind === 'move') {
-                // Skipped files stay, and so do the folders containing them
-                const removeSources = tree.skipped
-                    ? async () => {
-                          for (const uri of tree.copied) {
-                              await deleteAny(uri, false, options.archives);
-                          }
-                      }
-                    : () => deleteAny(src, true, options.archives);
+                const removeSources = () => deleteAny(src, true, options.archives);
                 // Only after the target archive was written, so a failure cannot lose data
                 await (options.archives ? options.archives.afterCommit(removeSources) : removeSources());
             }

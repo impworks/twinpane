@@ -49,7 +49,10 @@ export function isRemote(uri: vscode.Uri): boolean {
     return !!fsExtension(uri)?.remote;
 }
 
-/** Files above this size (bytes) are confirmed before they go over the network; 0: never. */
+/**
+ * Files above this size (bytes) are confirmed before they are downloaded implicitly, e.g. to
+ * be opened (not when copied or moved); 0: never.
+ */
 export function largeFileLimit(): number {
     const v = vscode.workspace.getConfiguration('twinPane.remote').get<number>('confirmFilesLargerThan', 1024 * 1024);
     return typeof v === 'number' && v > 0 ? v : 0;
