@@ -62,6 +62,14 @@ export function describeHostKey(key: Buffer): HostKeyInfo {
 
 type Cb<T> = (err: Error | undefined | null, value: T) => void;
 
+/** Progress and cancellation of a file transfer. */
+export interface TransferWatch {
+    /** Bytes transferred since the last call. */
+    onBytes(n: number): void;
+    /** Throws if the transfer is to stop (e.g. cancelled by the user). */
+    check(): void;
+}
+
 export class SftpSession {
     private closed = false;
     private readonly closeListeners: (() => void)[] = [];
@@ -206,7 +214,7 @@ export class SftpSession {
         return this.call<void>(cb => this.sftp.utimes(p, t, t, err => cb(err, undefined)));
     }
 
-    async readFile(p: string): Promise<Buffer> {
+    async readFile(p: string, watch?: TransferWatch): Promise<Buffer> {
         const handle = await this.call<Buffer>(cb => this.sftp.open(p, 'r', cb));
         try {
             const size = (await this.call<Stats>(cb => this.sftp.fstat(handle, cb))).size ?? 0;
@@ -215,6 +223,7 @@ export class SftpSession {
             let end = size;
             const worker = async () => {
                 while (next < size) {
+                    watch?.check();
                     const pos = next;
                     const len = Math.min(CHUNK, size - pos);
                     next += len;
@@ -225,6 +234,7 @@ export class SftpSession {
                             break;
                         }
                         got += n;
+                        watch?.onBytes(n);
                     }
                 }
             };
@@ -233,6 +243,7 @@ export class SftpSession {
             if (end === size) {
                 // Grown since fstat, or no size reported (e.g. files in /proc): read up to the end
                 for (let pos = size; ; ) {
+                    watch?.check();
                     const chunk = Buffer.allocUnsafe(CHUNK);
                     const n = await this.read(handle, chunk, 0, CHUNK, pos);
                     if (n === 0) {
@@ -240,6 +251,7 @@ export class SftpSession {
                     }
                     parts.push(chunk.subarray(0, n));
                     pos += n;
+                    watch?.onBytes(n);
                 }
             }
             return parts.length === 1 ? parts[0] : Buffer.concat(parts);
@@ -254,7 +266,7 @@ export class SftpSession {
     }
 
     /** Creates or replaces the file; an existing file keeps its permissions. */
-    async writeFile(p: string, data: Uint8Array): Promise<void> {
+    async writeFile(p: string, data: Uint8Array, watch?: TransferWatch): Promise<void> {
         const handle = await this.call<Buffer>(cb => this.sftp.open(p, 'w', cb));
         let handleClosed = false;
         try {
@@ -262,10 +274,12 @@ export class SftpSession {
             let next = 0;
             const worker = async () => {
                 while (next < buf.length) {
+                    watch?.check();
                     const pos = next;
                     const len = Math.min(CHUNK, buf.length - pos);
                     next += len;
                     await this.call<void>(cb => this.sftp.write(handle, buf, pos, len, pos, err => cb(err, undefined)));
+                    watch?.onBytes(len);
                 }
             };
             await Promise.all(Array.from({ length: PARALLEL }, worker));

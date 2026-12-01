@@ -7,7 +7,7 @@ import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { utils } from 'ssh2';
-import type { Entry, FsExtension } from '../fsx';
+import type { Entry, FsExtension, TransferWatch } from '../fsx';
 import { Cancelled, errorMessage } from '../util';
 import { Connection, ConnectionStore } from './connections';
 import { AuthenticationError, HostKeyInfo, HostKeyRejected, SFTP_NO_SUCH_FILE, SFTP_PERMISSION_DENIED, SftpSession } from './sftp';
@@ -423,7 +423,20 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
         return this.op(uri, (s, p) => s.readFile(p));
     }
 
-    async writeFile(uri: vscode.Uri, content: Uint8Array, options: { create: boolean; overwrite: boolean }): Promise<void> {
+    async readFileWatched(uri: vscode.Uri, watch: TransferWatch): Promise<Uint8Array> {
+        return this.op(uri, (s, p) => s.readFile(p, watch));
+    }
+
+    async writeFileWatched(uri: vscode.Uri, data: Uint8Array, watch: TransferWatch): Promise<void> {
+        await this.writeFile(uri, data, { create: true, overwrite: true }, watch);
+    }
+
+    async writeFile(
+        uri: vscode.Uri,
+        content: Uint8Array,
+        options: { create: boolean; overwrite: boolean },
+        watch?: TransferWatch,
+    ): Promise<void> {
         let created = false;
         await this.op(uri, async (s, p) => {
             const st = await s.stat(p).catch(() => undefined);
@@ -437,7 +450,7 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
                 throw vscode.FileSystemError.FileNotFound(uri);
             }
             created = !st;
-            await s.writeFile(p, content);
+            await s.writeFile(p, content, watch);
         });
         this.changeEmitter.fire([{ type: created ? vscode.FileChangeType.Created : vscode.FileChangeType.Changed, uri }]);
     }

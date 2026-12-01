@@ -65,6 +65,7 @@ import {
 import { checkKeyFile, RemoteManager, RemotePrompts } from './remote/manager';
 import { AuthMethod, Connection, CONNECTION_TYPES, ConnectionStore, ConnectionType } from './remote/connections';
 import { remoteId } from './remote/uri';
+import { StubSpec, Task, TaskManager, TaskSpec } from './tasks';
 
 export interface Services {
     context: vscode.ExtensionContext;
@@ -423,7 +424,9 @@ type Inbound =
     /** A folder chosen in the menu of a folder shortcut (see showShortcuts). */
     | { type: 'pickShortcut'; pane: number; slot: number; index: number }
     /** "Edit list..." in the menu of a folder shortcut. */
-    | { type: 'editShortcuts'; slot: number };
+    | { type: 'editShortcuts'; slot: number }
+    /** Cancel a running task (confirmed in the task list, F10). */
+    | { type: 'cancelTask'; id: number };
 
 interface NavOptions {
     /** Name to put the cursor on. */
@@ -474,6 +477,16 @@ export class FileManagerPanel {
     private readonly ready: Promise<void>;
     private markReady: () => void = () => undefined;
     private readonly disposables: vscode.Disposable[] = [];
+    /** Operations running in the background (task list, F10). */
+    private readonly tasks = new TaskManager();
+    /** Sends the progress of the tasks to the webview while there are any. */
+    private tasksTimer: ReturnType<typeof setInterval> | undefined;
+    /** Archive changes run one after the other: the archive manager has one batch at a time. */
+    private archiveQueue: Promise<unknown> = Promise.resolve();
+    /** Per pane: increased by every navigation, so an older one finishing late is dropped. */
+    private readonly navSeq = [0, 0];
+    /** Per pane: the folder being read by the latest navigation, until it is shown. */
+    private readonly navTarget: (vscode.Uri | undefined)[] = [undefined, undefined];
 
     static show(services: Services): void {
         if (this.current) {
@@ -518,6 +531,8 @@ export class FileManagerPanel {
             }),
             // Icon themes have light / high contrast variants
             vscode.window.onDidChangeActiveColorTheme(() => this.reloadIcons().catch(showError)),
+            this.tasks.onDidChange(() => this.tasksChanged()),
+            this.tasks,
         );
         services.archives.passwordPrompt = this.askPassword;
         services.remote.prompts = this.remotePrompts;
@@ -533,6 +548,11 @@ export class FileManagerPanel {
         }
         this.cancelDialogs();
         void vscode.commands.executeCommand('setContext', FOCUS_CONTEXT, false);
+        if (this.tasksTimer) {
+            clearInterval(this.tasksTimer);
+            this.tasksTimer = undefined;
+        }
+        // Also cancels the running tasks
         this.disposables.forEach(d => d.dispose());
     }
 
@@ -588,6 +608,106 @@ export class FileManagerPanel {
         }
         await this.loadIcons();
         await this.refreshAll();
+    }
+
+    // ------------------------------------------------------------------ tasks
+
+    /** Runs `fn` as a background task (see TaskManager.run); its errors are thrown as usual. */
+    private runTask<T>(spec: TaskSpec, fn: (task: Task) => Promise<T>): Promise<T> {
+        return this.tasks.run(spec, fn);
+    }
+
+    /**
+     * Runs `fn` in an archive batch (see ArchiveManager.batch) once the archive operations
+     * started before have ended; `needed` false runs it directly. Meanwhile the task says
+     * what it waits for.
+     */
+    private async archiveBatch<T>(
+        needed: boolean,
+        task: Task | undefined,
+        fn: () => Promise<T>,
+        opts: Parameters<ArchiveManager['batch']>[1] = {},
+    ): Promise<T> {
+        if (!needed) {
+            return fn();
+        }
+        const before = this.archiveQueue;
+        const run = (async () => {
+            await before.catch(() => undefined);
+            task?.check();
+            return this.services.archives.batch(fn, opts);
+        })();
+        this.archiveQueue = run.catch(() => undefined);
+        task?.report({ message: 'Waiting for another archive operation...' });
+        return run;
+    }
+
+    /** A task started or ended: the panes and the task list change. */
+    private tasksChanged(): void {
+        this.postTasks();
+        if (this.tasks.size && !this.tasksTimer) {
+            this.tasksTimer = setInterval(() => this.postTasks(), 500);
+        } else if (!this.tasks.size && this.tasksTimer) {
+            clearInterval(this.tasksTimer);
+            this.tasksTimer = undefined;
+        }
+    }
+
+    /** The tasks with their progress, and what they block or create in the folder of each pane. */
+    private postTasks(): void {
+        this.post({
+            type: 'tasks',
+            tasks: this.tasks.list().map(t => t.view()),
+            panes: [0, 1].map(i => {
+                const f = this.tasks.folder(this.paths[i], name => this.listedName(i, name));
+                return { ...f, stubs: f.stubs.map(s => ({ ...s, icon: this.icons.resolve(s.name, s.dir) })) };
+            }),
+        });
+    }
+
+    /** The name of an item of the listing, which may differ in case on Windows and macOS. */
+    private listedName(pane: number, name: string): string | undefined {
+        const listing = this.listings[pane];
+        if (listing.has(name)) {
+            return name;
+        }
+        if (this.paths[pane].scheme === 'file' && process.platform !== 'linux') {
+            const lower = name.toLowerCase();
+            for (const n of listing.keys()) {
+                if (n.toLowerCase() === lower) {
+                    return n;
+                }
+            }
+        }
+        return undefined;
+    }
+
+    /** The item is part of a running task: it cannot be selected, opened or changed. */
+    private isBlocked(pane: number, name: string): boolean {
+        return !!this.tasks.size && !!this.tasks.blocking(vscode.Uri.joinPath(this.paths[pane], name));
+    }
+
+    /** F10: the list of running tasks (shown by the webview, which has their state). */
+    showTasks(): void {
+        this.post({ type: 'showTasks' });
+    }
+
+    /** "Copy foo.dat", "Delete 3 items". */
+    private taskTitle(verb: string, names: string[]): string {
+        return `${verb} ${names.length === 1 ? names[0] : `${names.length} items`}`;
+    }
+
+    /** Stubs for items of pane `src` arriving at `target` (see resolveTarget). */
+    private stubsFor(src: number, names: string[], target: vscode.Uri, intoDir: boolean): StubSpec[] {
+        return names.map(n => {
+            const e = this.listings[src].get(n);
+            return { uri: intoDir ? vscode.Uri.joinPath(target, n) : target, dir: !!e?.dir, size: e?.size };
+        });
+    }
+
+    /** Refresh after a background operation: `opts` only apply if the pane still shows `was`. */
+    private async refreshAfter(pane: number, was: vscode.Uri, opts: NavOptions = {}): Promise<boolean> {
+        return this.refresh(pane, u.isSame(this.navTarget[pane] ?? this.paths[pane], was) ? opts : {});
     }
 
     // ---------------------------------------------------------------- dialogs
@@ -972,20 +1092,39 @@ export class FileManagerPanel {
                     await this.settings({ tab: 'shortcuts', slot: m.slot });
                 }
                 break;
+            case 'cancelTask':
+                this.tasks.cancel(Number(m.id));
+                break;
         }
     }
 
+    /**
+     * Shows folder `uri` in the pane. If another navigation of the pane starts before the folder
+     * was read (the user moves on while a background operation refreshes), this one is dropped
+     * and counts as done.
+     */
     private async navigate(pane: number, uri: vscode.Uri, opts: NavOptions = {}, silent = false): Promise<boolean> {
+        const seq = ++this.navSeq[pane];
+        this.navTarget[pane] = uri;
+        const current = () => seq === this.navSeq[pane];
         let entries: Entry[];
         try {
             entries = await readEntries(uri);
         } catch (e) {
+            if (!current()) {
+                return true;
+            }
+            this.navTarget[pane] = undefined;
             // e.g. the password prompt of a server was cancelled
             if (!silent && !(e instanceof Cancelled)) {
                 showError(new Error(`Cannot read ${u.displayPath(uri)}: ${e instanceof Error ? e.message : e}`));
             }
             return false;
         }
+        if (!current()) {
+            return true;
+        }
+        this.navTarget[pane] = undefined;
         for (const e of entries) {
             e.icon = this.icons.resolve(e.name, e.dir);
         }
@@ -1000,6 +1139,10 @@ export class FileManagerPanel {
             focus: opts.focus,
             clearSelection: opts.clearSelection,
         });
+        if (this.tasks.size) {
+            // Blocked items and stubs of the new folder
+            this.postTasks();
+        }
         this.savePaths();
         return true;
     }
@@ -1009,7 +1152,8 @@ export class FileManagerPanel {
      * in the other pane), the pane falls back to the nearest existing parent folder.
      */
     private async refresh(pane: number, opts: NavOptions = {}): Promise<boolean> {
-        const uri = this.paths[pane];
+        // A folder being opened right now is the one to show
+        const uri = this.navTarget[pane] ?? this.paths[pane];
         if (await this.navigate(pane, uri, opts, true)) {
             return true;
         }
@@ -1048,7 +1192,7 @@ export class FileManagerPanel {
             return this.goUp(pane);
         }
         const entry = this.listings[pane].get(name);
-        if (!entry) {
+        if (!entry || this.isBlocked(pane, name)) {
             return;
         }
         const uri = vscode.Uri.joinPath(this.paths[pane], name);
@@ -1061,7 +1205,7 @@ export class FileManagerPanel {
                 return;
             }
             // Extract / download to a temporary folder, so the system's application can open it
-            const data = await readAny(uri, this.services.archives);
+            const data = await this.readForOpen(uri, entry.size);
             const dir = path.join(os.tmpdir(), 'twin-pane-open', crypto.randomBytes(6).toString('hex'));
             await fsp.mkdir(dir, { recursive: true });
             const file = path.join(dir, name);
@@ -1073,6 +1217,24 @@ export class FileManagerPanel {
     }
 
     /**
+     * Extracts a file from an archive or downloads it from a server to be opened (Enter, F4),
+     * as a task: the file is blocked meanwhile, and the download can be cancelled.
+     */
+    private readForOpen(uri: vscode.Uri, size: number | undefined): Promise<Buffer> {
+        const remote = isRemote(uri);
+        const name = u.basename(uri);
+        return this.runTask({ title: `${remote ? 'Download' : 'Extract'} ${name}`, locks: [uri] }, async task => {
+            task.total(remote ? size : undefined, 'bytes');
+            const data = await readAny(uri, this.services.archives, {
+                onBytes: n => task.advance(n),
+                check: () => task.check(),
+            });
+            task.check();
+            return data;
+        });
+    }
+
+    /**
      * Shift+Enter on a folder: open it in the system's file manager (File Explorer).
      * On ".." it opens the current folder, as in Far Manager.
      */
@@ -1080,7 +1242,7 @@ export class FileManagerPanel {
         let uri: vscode.Uri | undefined;
         if (name === '..') {
             uri = this.paths[pane];
-        } else if (this.listings[pane].get(name)?.dir) {
+        } else if (this.listings[pane].get(name)?.dir && !this.isBlocked(pane, name)) {
             uri = vscode.Uri.joinPath(this.paths[pane], name);
         }
         // Folders inside archives or on remote sources have no place in the local file manager
@@ -1091,13 +1253,16 @@ export class FileManagerPanel {
 
     // ----------------------------------------------------------- selection
 
+    /** The item under the cursor; not ".." and not an item blocked by a task. */
     private cursorName(pane: number): string | undefined {
         const name = this.ui.panes[pane]?.cursor;
-        return name && name !== '..' && this.listings[pane].has(name) ? name : undefined;
+        return name && name !== '..' && this.listings[pane].has(name) && !this.isBlocked(pane, name) ? name : undefined;
     }
 
     private selectedNames(pane: number): string[] {
-        return (this.ui.panes[pane]?.selected ?? []).filter(n => n !== '..' && this.listings[pane].has(n));
+        return (this.ui.panes[pane]?.selected ?? []).filter(
+            n => n !== '..' && this.listings[pane].has(n) && !this.isBlocked(pane, n),
+        );
     }
 
     /** Selected items, or the item under the cursor if nothing is selected. */
@@ -1126,7 +1291,7 @@ export class FileManagerPanel {
         const uri = vscode.Uri.joinPath(this.paths[pane], name);
         if (isArchiveUri(uri)) {
             // Asks for the password here; the editor would only show an error
-            await readAny(uri, this.services.archives);
+            await this.readForOpen(uri, undefined);
         }
         if (!(await this.confirmLargeOpen(uri, this.listings[pane].get(name)?.size))) {
             return;
@@ -1157,7 +1322,7 @@ export class FileManagerPanel {
         try {
             if (!existing) {
                 const archives = this.services.archives;
-                await archives.batch(async () => {
+                await this.archiveBatch(isArchiveUri(target), undefined, async () => {
                     const parent = u.parentOf(target);
                     if (parent) {
                         await createDirectoryAny(parent, archives);
@@ -1256,11 +1421,21 @@ export class FileManagerPanel {
         }
 
         const sources = names.map(n => vscode.Uri.joinPath(this.paths[src], n));
+        const srcArchive = parseArchiveUri(this.paths[src])?.file;
+        const destArchive = parseArchiveUri(target)?.file;
+        const was = [this.paths[0], this.paths[1]];
         try {
-            await vscode.window.withProgress(
-                { location: vscode.ProgressLocation.Notification, title: `${verb === 'Copy' ? 'Copying' : 'Moving'}`, cancellable: true },
-                (progress, token) =>
-                    archives.batch(
+            await this.runTask(
+                {
+                    title: this.taskTitle(verb, names),
+                    // Archives that are rewritten are blocked as files
+                    locks: [...sources, ...[srcArchive, destArchive].filter((f): f is vscode.Uri => !!f)],
+                    stubs: this.stubsFor(src, names, target, intoDir),
+                },
+                task =>
+                    this.archiveBatch(
+                        !!(srcArchive || destArchive),
+                        task,
                         async () => {
                             if (intoDir && !exists) {
                                 await createDirectoryAny(target, archives);
@@ -1271,15 +1446,15 @@ export class FileManagerPanel {
                                 target,
                                 intoDir,
                                 { strategy, ask: this.askConflict, archives },
-                                progress,
-                                token,
+                                task,
+                                task.token,
                             );
                         },
-                        { targets, progress },
+                        { targets, progress: task },
                     ),
             );
         } finally {
-            await this.refreshAfterTransfer(src, names, target, intoDir);
+            await this.refreshAfterTransfer(src, names, target, intoDir, was);
         }
     }
 
@@ -1299,13 +1474,23 @@ export class FileManagerPanel {
         return { target, intoDir, exists: !!stat };
     }
 
-    /** Refreshes both panes and puts the cursor of the destination pane on the new item. */
-    private async refreshAfterTransfer(src: number, names: string[], target: vscode.Uri, intoDir: boolean): Promise<void> {
+    /**
+     * Refreshes both panes and puts the cursor of the destination pane on the new item. `was`:
+     * the folders of the panes when the operation started; a pane that has moved on since then
+     * keeps its cursor and selection.
+     */
+    private async refreshAfterTransfer(
+        src: number,
+        names: string[],
+        target: vscode.Uri,
+        intoDir: boolean,
+        was: vscode.Uri[] = [this.paths[0], this.paths[1]],
+    ): Promise<void> {
         const dst = 1 - src;
         const destDir = intoDir ? target : u.parentOf(target);
         const destName = intoDir ? names[0] : u.basename(target);
-        await this.refresh(src, { clearSelection: true });
-        await this.refresh(dst, { focus: destDir && u.isSame(destDir, this.paths[dst]) ? destName : undefined });
+        await this.refreshAfter(src, was[src], { clearSelection: true });
+        await this.refreshAfter(dst, was[dst], { focus: destDir && u.isSame(destDir, was[dst]) ? destName : undefined });
     }
 
     /** Alt+F6 */
@@ -1400,11 +1585,19 @@ export class FileManagerPanel {
         const src = vscode.Uri.joinPath(this.paths[pane], name);
         const dest = u.parseUserPath(newName, this.paths[pane]);
         const archives = this.services.archives;
+        const archiveFiles = [src, dest].map(x => parseArchiveUri(x)?.file).filter((f): f is vscode.Uri => !!f);
+        const was = this.paths[pane];
         try {
-            await vscode.window.withProgress(
-                { location: vscode.ProgressLocation.Notification, title: 'Renaming', cancellable: true },
-                (progress, token) =>
-                    archives.batch(
+            await this.runTask(
+                {
+                    title: `Rename ${name}`,
+                    locks: [src, ...archiveFiles],
+                    stubs: this.stubsFor(pane, [name], dest, false),
+                },
+                task =>
+                    this.archiveBatch(
+                        archiveFiles.length > 0,
+                        task,
                         () =>
                             transfer(
                                 'move',
@@ -1412,14 +1605,14 @@ export class FileManagerPanel {
                                 dest,
                                 false,
                                 { strategy: 'ask', ask: this.askConflict, archives },
-                                progress,
-                                token,
+                                task,
+                                task.token,
                             ),
-                        { progress },
+                        { progress: task },
                     ),
             );
         } finally {
-            await this.refresh(pane, { focus: u.basename(dest) });
+            await this.refreshAfter(pane, was, { focus: u.basename(dest) });
             await this.refresh(1 - pane);
         }
     }
@@ -1442,7 +1635,7 @@ export class FileManagerPanel {
         const target = u.parseUserPath(name, this.paths[pane]);
         const archives = this.services.archives;
         try {
-            await archives.batch(() => createDirectoryAny(target, archives));
+            await this.archiveBatch(isArchiveUri(target), undefined, () => createDirectoryAny(target, archives));
         } finally {
             await this.refresh(pane, { focus: name.split(/[\\/]/)[0] });
             await this.refresh(1 - pane);
@@ -1486,14 +1679,17 @@ export class FileManagerPanel {
         }
         const uris = names.map(n => vscode.Uri.joinPath(this.paths[pane], n));
         const archives = this.services.archives;
+        const archive = parseArchiveUri(this.paths[pane])?.file;
+        const was = this.paths[pane];
         try {
-            await vscode.window.withProgress(
-                { location: vscode.ProgressLocation.Notification, title: 'Deleting', cancellable: true },
-                (progress, token) => archives.batch(() => deleteItems(uris, useTrash, progress, token, archives), { progress }),
+            await this.runTask({ title: this.taskTitle('Delete', names), locks: archive ? [...uris, archive] : uris }, task =>
+                this.archiveBatch(!!archive, task, () => deleteItems(uris, useTrash, task, task.token, archives), {
+                    progress: task,
+                }),
             );
         } finally {
             // The webview keeps the cursor near its old position when the item is gone
-            await this.refresh(pane, { clearSelection: true });
+            await this.refreshAfter(pane, was, { clearSelection: true });
             await this.refresh(1 - pane);
         }
     }
@@ -1586,7 +1782,7 @@ export class FileManagerPanel {
     async enterArchive(): Promise<void> {
         const pane = this.active;
         const name = this.ui.panes[pane]?.cursor;
-        if (!name) {
+        if (!name || (name !== '..' && this.isBlocked(pane, name))) {
             return;
         }
         const entry = this.listings[pane].get(name);
@@ -1714,20 +1910,35 @@ export class FileManagerPanel {
         }
 
         const sources = names.map(n => vscode.Uri.joinPath(here, n));
+        const was = [this.paths[0], this.paths[1]];
         try {
-            await vscode.window.withProgress(
-                { location: vscode.ProgressLocation.Notification, title: 'Creating archive', cancellable: true },
-                (progress, token) =>
-                    archives.batch(
+            await this.runTask(
+                {
+                    title: `${existing ? 'Add to' : 'Create'} ${u.basename(file)}`,
+                    locks: inArchive ? [...sources, inArchive.file] : sources,
+                    stubs: [{ uri: file, dir: false }],
+                },
+                task =>
+                    this.archiveBatch(
+                        true,
+                        task,
                         () =>
-                            transfer('copy', sources, archiveUri(file), true, { strategy, ask: this.askConflict, archives }, progress, token),
-                        { targets: [{ file, settings }], progress },
+                            transfer(
+                                'copy',
+                                sources,
+                                archiveUri(file),
+                                true,
+                                { strategy, ask: this.askConflict, archives },
+                                task,
+                                task.token,
+                            ),
+                        { targets: [{ file, settings }], progress: task },
                     ),
             );
         } finally {
             const dir = u.parentOf(file);
             for (const i of [pane, 1 - pane]) {
-                await this.refresh(i, { focus: dir && u.isSame(dir, this.paths[i]) ? u.basename(file) : undefined });
+                await this.refreshAfter(i, was[i], { focus: dir && u.isSame(dir, was[i]) ? u.basename(file) : undefined });
             }
         }
     }

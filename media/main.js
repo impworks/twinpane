@@ -20,14 +20,20 @@
     const DATE_WIDTH = { 'YYYY-MM-DD': 10, 'YYYY-MM-DD HH:mm': 16, 'YYYY-MM-DD HH:mm:ss': 19 };
 
     /**
+     * `task`: id of the running task that blocks the item; `stub`: an item the task is creating,
+     * which does not exist yet.
      * @typedef {{ name: string, dir: boolean, size?: number, mtime?: number, link?: boolean,
-     *   hidden?: boolean, icon?: string, up?: boolean }} Entry
+     *   hidden?: boolean, icon?: string, up?: boolean, task?: number, stub?: boolean }} Entry
      * @typedef {'name' | 'ext' | 'size' | 'mtime'} SortKey
      * @typedef {{ rows: number, cols: { left: number, width: number }[], total: number }} BriefLayout
+     * @typedef {{ all?: number, blocked: Record<string, number>,
+     *   stubs: { name: string, dir: boolean, size?: number, icon?: string, task: number }[] }} FolderTasks
      * @typedef {{ index: number, el: HTMLElement, header: HTMLElement, cols: HTMLElement, list: HTMLElement,
      *   spacer: HTMLElement, status: HTMLElement, path: string, isRoot: boolean, raw: Entry[], entries: Entry[],
      *   cursor: number, selected: Set<string>, view: 'brief' | 'detailed', sortKey: SortKey, sortDesc: boolean,
-     *   shiftMode: boolean | null, widths: number[] | null, layout: BriefLayout | null, layoutKey: string }} Pane
+     *   shiftMode: boolean | null, widths: number[] | null, layout: BriefLayout | null, layoutKey: string,
+     *   tasks: FolderTasks, tasksKey: string }} Pane
+     * @typedef {{ id: number, title: string, detail?: string, percent?: number, speed?: number }} TaskView
      */
 
     /** @type {Pane[]} */
@@ -52,8 +58,20 @@
         widths: null,
         layout: null,
         layoutKey: '',
+        tasks: noTasks(),
+        tasksKey: '',
     }));
     let active = 0;
+
+    /** @returns {FolderTasks} */
+    function noTasks() {
+        return { blocked: {}, stubs: [] };
+    }
+
+    /** Running tasks, updated by the host twice a second. @type {TaskView[]} */
+    let taskList = [];
+    /** @type {Map<number, TaskView>} */
+    let taskById = new Map();
 
     let config = { showExt: false, dateFormat: 'YYYY-MM-DD HH:mm', showHidden: true };
     let icons = { folder: '_folder', file: '_file' };
@@ -70,7 +88,7 @@
      * keybindings (Delete, F5...), which the host ignores while this is set.
      */
     function syncModal() {
-        const open = !!(dialog || popup);
+        const open = !!(dialog || popup || tasksPopup);
         if (open !== modalSent) {
             modalSent = open;
             vscode.postMessage({ type: 'modal', open });
@@ -103,6 +121,38 @@
         }
         return `${i === 0 ? n : n.toFixed(1)} ${UNITS[i]}`;
     }
+
+    /** Bytes per second. @param {number} n */
+    function fmtSpeed(n) {
+        return `${fmtSize(Math.round(n))}/s`;
+    }
+
+    /**
+     * Keeps a CSS animation in phase when its element is re-created (rows are re-rendered on
+     * every change): a negative delay starts it where it would be now.
+     * @param {HTMLElement} node @param {number} periodMs
+     */
+    function syncAnimation(node, periodMs) {
+        node.style.animationDelay = `-${Date.now() % periodMs}ms`;
+        return node;
+    }
+
+    /**
+     * A progress bar with the percentage over it; without a percentage it is indeterminate.
+     * @param {number | undefined} percent
+     */
+    function progressBar(percent) {
+        const bar = el('span', 'progress' + (percent === undefined ? ' indeterminate' : ''));
+        const fill = el('span', 'fill');
+        if (percent === undefined) syncAnimation(fill, 1500);
+        else fill.style.width = `${percent}%`;
+        bar.append(fill);
+        if (percent !== undefined) bar.append(el('span', 'pct', `${Math.floor(percent)}%`));
+        return bar;
+    }
+
+    /** The progress of the task that blocks an item. @param {Entry} e */
+    const taskPercent = e => (e.task === undefined ? undefined : taskById.get(e.task)?.percent);
 
     /** CSS class for the size colour: B, KB, MB, GB+. @param {number} n */
     const sizeClass = n => (n < 1024 ? 'sz-b' : n < 1024 * 1024 ? 'sz-kb' : n < 1024 * 1024 * 1024 ? 'sz-mb' : 'sz-gb');
@@ -162,9 +212,19 @@
             else if (key === 'mtime') r = (a.mtime ?? 0) - (b.mtime ?? 0);
             return (r || collator.compare(a.name, b.name)) * dir;
         };
+        // Items blocked by a running task, and the ones it is creating (stubs)
+        const t = p.tasks;
+        const listed = visibleRaw(p).map(e => {
+            const task = t.all ?? t.blocked[e.name];
+            return task === undefined ? e : { ...e, task };
+        });
+        const names = new Set(listed.map(e => e.name));
+        for (const s of t.stubs) {
+            if (!names.has(s.name)) listed.push({ name: s.name, dir: s.dir, size: s.size, icon: s.icon, task: s.task, stub: true });
+        }
         /** @type {Entry[]} */
         const entries = p.isRoot ? [] : [{ name: '..', dir: true, up: true }];
-        entries.push(...visibleRaw(p).sort(cmp));
+        entries.push(...listed.sort(cmp));
         p.entries = entries;
         p.widths = null;
         p.layoutKey = '';
@@ -235,6 +295,7 @@
             (e.dir ? ' dir' : '') +
             (e.link ? ' link' : '') +
             (e.hidden ? ' hidden' : '') +
+            (e.task !== undefined ? ' blocked' : '') +
             (p.selected.has(e.name) ? ' selected' : '') +
             (i === p.cursor ? ' cursor' : '');
         row.dataset.index = String(i);
@@ -245,7 +306,10 @@
     function nameCell(e, text) {
         const name = el('span', 'name');
         const icon = e.icon ?? (e.dir ? icons.folder : icons.file);
-        name.append(el('span', `icon ti-${e.up ? icons.folder : icon}`), el('span', 'text', text));
+        // A blocked item spins instead of its icon
+        const iconEl =
+            e.task !== undefined ? syncAnimation(el('span', 'icon spinner'), 900) : el('span', `icon ti-${e.up ? icons.folder : icon}`);
+        name.append(iconEl, el('span', 'text', text));
         return name;
     }
 
@@ -273,11 +337,13 @@
             row.append(nameCell(e, ext ? e.name.slice(0, -ext.length - 1) : e.name));
             if (config.showExt) row.append(el('span', 'ext', ext));
             const size = el('span', 'size');
-            if (!e.dir && e.size !== undefined) {
+            if (e.task !== undefined) {
+                size.append(progressBar(taskPercent(e)));
+            } else if (!e.dir && e.size !== undefined) {
                 size.textContent = fmtSize(e.size);
                 size.classList.add(sizeClass(e.size));
             }
-            row.append(size, el('span', 'date', e.up ? '' : fmtDate(e.mtime)));
+            row.append(size, el('span', 'date', e.up || e.task !== undefined ? '' : fmtDate(e.mtime)));
             frag.append(row);
         }
         p.spacer.replaceChildren(frag);
@@ -349,6 +415,7 @@
         let bytes = 0;
         let files = 0;
         let dirs = 0;
+        // Stubs of running tasks do not exist yet
         for (const e of visibleRaw(p)) {
             if (sel && !p.selected.has(e.name)) continue;
             if (e.dir) dirs++;
@@ -436,7 +503,8 @@
     /** @param {Pane} p @param {number} i @param {boolean} on */
     function setSelected(p, i, on) {
         const e = p.entries[i];
-        if (!e || e.up) return;
+        // Items of a running task cannot be selected
+        if (!e || e.up || (on && e.task !== undefined)) return;
         if (on) p.selected.add(e.name);
         else p.selected.delete(e.name);
     }
@@ -487,7 +555,8 @@
     /** @param {Pane} p */
     function activate(p) {
         const e = p.entries[p.cursor];
-        if (e) vscode.postMessage({ type: 'activate', pane: p.index, name: e.name });
+        // Items of a running task cannot be opened (the host checks this as well)
+        if (e && e.task === undefined) vscode.postMessage({ type: 'activate', pane: p.index, name: e.name });
     }
 
     let lastMask = '*.*';
@@ -540,6 +609,10 @@
         }
         if (popup) {
             popupKey(e);
+            return;
+        }
+        if (tasksPopup) {
+            tasksKey(e);
             return;
         }
         const hotkey = hotkeys.classify(e, ctrlKeys.side());
@@ -603,7 +676,7 @@
                 if (e.shiftKey) {
                     // Shift+Enter: open the folder in the system's file manager
                     const entry = p.entries[p.cursor];
-                    if (entry) vscode.postMessage({ type: 'openExternal', pane: p.index, name: entry.name });
+                    if (entry && entry.task === undefined) vscode.postMessage({ type: 'openExternal', pane: p.index, name: entry.name });
                     break;
                 }
                 activate(p);
@@ -712,6 +785,7 @@
             F7: ['Folder', 'mkdir'],
             F8: ['Delete', 'delete'],
             F9: ['Settings', 'settings'],
+            F10: ['Tasks', 'tasks'],
         },
         shift: {
             F1: ['Archive', 'createArchive'],
@@ -741,6 +815,14 @@
             btn.dataset.cmd = cmd;
             btn.disabled = !cmd;
         }
+        updateTaskCount();
+    }
+
+    /** The number of running tasks next to "Tasks" (F10). */
+    function updateTaskCount() {
+        const btn = keyButtons.find(b => b.dataset.cmd === 'tasks');
+        for (const b of keyButtons) b.querySelector('.count')?.remove();
+        if (btn && taskList.length) btn.append(el('span', 'count', String(taskList.length)));
     }
 
     for (const btn of keyButtons) {
@@ -803,6 +885,7 @@
     /** @param {Popup} p */
     function openPopup(p) {
         if (!p.items.length) return;
+        closeTasks();
         setActive(p.pane);
         popup = p;
         renderPopup();
@@ -917,9 +1000,192 @@
         'mousedown',
         e => {
             if (popup && !popupEl.contains(/** @type {Node} */ (e.target))) closePopup();
+            if (tasksPopup && !popupEl.contains(/** @type {Node} */ (e.target))) closeTasks();
         },
         true,
     );
+
+    // ------------------------------------------------------------- task list
+    // F10: the running operations with their progress; Delete or the X button cancels one
+    // (after a confirmation), Escape closes the list. Updated with every "tasks" message.
+
+    /** The open task list; `current`: id of the highlighted task. @type {{ current: number | undefined } | null} */
+    let tasksPopup = null;
+
+    function openTasks() {
+        if (dialog) return;
+        closePopup();
+        tasksPopup = { current: taskList[0]?.id };
+        renderTasks(true);
+        syncModal();
+    }
+
+    function closeTasks() {
+        if (!tasksPopup) return;
+        tasksPopup = null;
+        popupEl.hidden = true;
+        popupEl.className = '';
+        popupEl.replaceChildren();
+        syncModal();
+    }
+
+    /**
+     * Fills the task list. Rows of tasks that are still there are updated in place, so the
+     * bars do not jump and a click on X is not lost; `center` positions the list again.
+     * @param {boolean} [center]
+     */
+    function renderTasks(center) {
+        if (!tasksPopup) return;
+        if (!taskById.has(/** @type {number} */ (tasksPopup.current))) tasksPopup.current = taskList[0]?.id;
+        const ids = taskList.map(t => t.id).join(',');
+        if (popupEl.dataset.ids !== ids || !popupEl.classList.contains('tasks')) {
+            const frag = document.createDocumentFragment();
+            frag.append(el('span', 'group', 'Running operations'));
+            if (!taskList.length) frag.append(el('div', 'empty', 'No operations are running.'));
+            for (const t of taskList) {
+                const row = el('div', 'task');
+                row.dataset.id = String(t.id);
+                const head = el('div', 'task-head');
+                const cancel = /** @type {HTMLButtonElement} */ (el('button', 'cancel', '✕'));
+                cancel.type = 'button';
+                cancel.tabIndex = -1;
+                cancel.title = 'Cancel (Delete)';
+                cancel.addEventListener('mousedown', ev => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    confirmCancel(t.id);
+                });
+                head.append(el('span', 'title', t.title), el('span', 'speed'), cancel);
+                row.append(head, el('div', 'bar'), el('div', 'detail'));
+                row.addEventListener('mousedown', ev => {
+                    ev.preventDefault();
+                    if (tasksPopup) tasksPopup.current = t.id;
+                    renderTasks();
+                });
+                frag.append(row);
+            }
+            popupEl.replaceChildren(frag);
+            popupEl.dataset.ids = ids;
+            popupEl.className = 'centered tasks';
+            popupEl.hidden = false;
+            center = true;
+        }
+        for (const row of /** @type {NodeListOf<HTMLElement>} */ (popupEl.querySelectorAll('.task'))) {
+            const t = taskById.get(Number(row.dataset.id));
+            if (!t) continue;
+            row.classList.toggle('current', t.id === tasksPopup.current);
+            /** @type {HTMLElement} */ (row.querySelector('.speed')).textContent = t.speed !== undefined ? fmtSpeed(t.speed) : '';
+            const detail = /** @type {HTMLElement} */ (row.querySelector('.detail'));
+            // Shown right to left (end of long paths visible); the LTR marks keep the text in order
+            detail.textContent = t.detail ? '‎' + t.detail + '‎' : '';
+            detail.title = t.detail ?? '';
+            const bar = /** @type {HTMLElement} */ (row.querySelector('.bar'));
+            const fill = bar.querySelector('.fill');
+            const pct = bar.querySelector('.pct');
+            // Rebuilt only when it changes between determinate and indeterminate
+            if (!bar.firstChild || (t.percent === undefined) !== bar.firstElementChild?.classList.contains('indeterminate')) {
+                bar.replaceChildren(progressBar(t.percent));
+            } else if (t.percent !== undefined && fill instanceof HTMLElement && pct) {
+                fill.style.width = `${t.percent}%`;
+                pct.textContent = `${Math.floor(t.percent)}%`;
+            }
+        }
+        if (center) {
+            popupEl.style.left = Math.max(4, (window.innerWidth - popupEl.offsetWidth) / 2) + 'px';
+            popupEl.style.top = Math.max(4, (window.innerHeight - popupEl.offsetHeight) / 3) + 'px';
+        }
+        popupEl.querySelector('.task.current')?.scrollIntoView({ block: 'nearest' });
+    }
+
+    /** Asks before a task is cancelled; the list opens again afterwards. @param {number} id */
+    function confirmCancel(id) {
+        const t = taskById.get(id);
+        if (!t) return;
+        closeTasks();
+        openDialog(
+            {
+                title: 'Cancel operation',
+                fields: [
+                    { kind: 'message', text: `Cancel "${t.title}"?` },
+                    { kind: 'message', text: 'What has been done so far is kept.', muted: true },
+                ],
+                buttons: [
+                    { id: 'ok', label: 'Cancel operation', primary: true, danger: true },
+                    { id: 'cancel', label: 'Continue' },
+                ],
+            },
+            result => {
+                if (result) vscode.postMessage({ type: 'cancelTask', id });
+                openTasks();
+                if (tasksPopup && taskById.has(id)) {
+                    tasksPopup.current = id;
+                    renderTasks();
+                }
+            },
+        );
+    }
+
+    /** @param {KeyboardEvent} e */
+    function tasksKey(e) {
+        if (!tasksPopup) return;
+        if (e.altKey) return;
+        const ids = taskList.map(t => t.id);
+        const i = ids.indexOf(/** @type {number} */ (tasksPopup.current));
+        switch (e.key) {
+            case 'ArrowUp':
+                if (ids.length) tasksPopup.current = ids[(i - 1 + ids.length) % ids.length];
+                break;
+            case 'ArrowDown':
+                if (ids.length) tasksPopup.current = ids[(i + 1) % ids.length];
+                break;
+            case 'Home':
+            case 'PageUp':
+                tasksPopup.current = ids[0];
+                break;
+            case 'End':
+            case 'PageDown':
+                tasksPopup.current = ids[ids.length - 1];
+                break;
+            case 'Delete':
+                e.preventDefault();
+                if (tasksPopup.current !== undefined) confirmCancel(tasksPopup.current);
+                return;
+            case 'Escape':
+                e.preventDefault();
+                closeTasks();
+                return;
+            default:
+                // F-keys and the like still reach VS Code keybindings, which ignore them while this is open
+                return;
+        }
+        e.preventDefault();
+        renderTasks();
+    }
+
+    /**
+     * A "tasks" message: the progress of the running tasks, and per pane the items they block
+     * or create. The panes are sorted again only when those change.
+     * @param {{ tasks: TaskView[], panes: FolderTasks[] }} m
+     */
+    function applyTasks(m) {
+        taskList = m.tasks || [];
+        taskById = new Map(taskList.map(t => [t.id, t]));
+        panes.forEach((p, i) => {
+            const next = m.panes?.[i] ?? noTasks();
+            const key = JSON.stringify(next);
+            if (key !== p.tasksKey) {
+                p.tasks = next;
+                p.tasksKey = key;
+                // Blocked items leave the selection (before resort, which reports the state)
+                for (const e of p.raw) if (next.all !== undefined || next.blocked[e.name] !== undefined) p.selected.delete(e.name);
+                resort(p);
+            } else if (p.entries.some(e => e.task !== undefined)) {
+                render(p);
+            }
+        });
+        updateTaskCount();
+        renderTasks();
+    }
 
     // ---------------------------------------------------------------- dialogs
     // Spec format: see DialogSpec in src/panel.ts.
@@ -1927,6 +2193,11 @@
         // stop trailing "\" or ":" from being moved to the front ("C:\" shown as "\:C")
         p.header.textContent = '\u200E' + m.path + '\u200E';
         p.header.title = m.path;
+        if (!samePath) {
+            // The tasks of the new folder follow in a "tasks" message
+            p.tasks = noTasks();
+            p.tasksKey = '';
+        }
         sortEntries(p);
 
         /** @type {Map<string, number>} */
@@ -1968,6 +2239,12 @@
                 break;
             case 'showShortcuts':
                 openShortcuts(m);
+                break;
+            case 'tasks':
+                applyTasks(m);
+                break;
+            case 'showTasks':
+                openTasks();
                 break;
             case 'setView':
                 setView(panes[active], m.view);
@@ -2041,6 +2318,7 @@
             render(p);
         }
         if (popup) renderPopup();
+        if (tasksPopup) renderTasks(true);
     });
 
     // VS Code keybindings (F5 etc.) are only active while the panes have focus

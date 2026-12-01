@@ -60,8 +60,26 @@ Planned in upcoming releases:
 | Alt+F7 | Find files (mask, text, case, location) |
 | Ctrl+R | Refresh |
 | F9 | Settings (view options, folder shortcuts, status of the 7z and rar executables, server connections) |
+| F10 | Running operations: progress, speed; Delete or X cancels one (after a confirmation), Esc closes |
 
 Moving to another folder clears the selection.
+
+## Running operations
+
+Copy, move, rename, delete, creating archives and extracting / downloading a file to open it
+run in the background; the panes stay usable meanwhile. F10 lists them with a progress bar
+(percentage when the amount is known, otherwise an indeterminate bar) and the speed of data
+transfers, updated twice a second; the F10 button shows how many are running. An operation
+can only be cancelled there.
+
+Items an operation works on are blocked until it ends: greyed out with a spinning icon and its
+progress in the Size column; they cannot be selected, opened or changed. Items being created
+(the targets of a copy or move) appear in their folder as blocked placeholders right away, also
+when you come back to that folder later. Operations on archives run one after another.
+
+Large local files (4 MB and more) are copied as a stream, so progress and cancellation work in
+the middle of a file (the partial copy is removed); on Windows such files keep their read-only
+attribute, but not hidden / system.
 
 ## Folder shortcuts
 

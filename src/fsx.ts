@@ -31,6 +31,18 @@ export interface FsExtension {
     setMtime(uri: vscode.Uri, mtime: number): Promise<void>;
     /** File contents go over the network: large files are confirmed first (see largeFileLimit). */
     readonly remote: boolean;
+    /** readFile with progress (bytes received) and cancellation. */
+    readFileWatched?(uri: vscode.Uri, watch: TransferWatch): Promise<Uint8Array>;
+    /** writeFile (create or overwrite) with progress (bytes sent) and cancellation. */
+    writeFileWatched?(uri: vscode.Uri, data: Uint8Array, watch: TransferWatch): Promise<void>;
+}
+
+/** Progress and cancellation of a file transfer. */
+export interface TransferWatch {
+    /** Bytes transferred since the last call. */
+    onBytes(n: number): void;
+    /** Throws Cancelled if the transfer is to stop. */
+    check(): void;
 }
 
 const extensions = new Map<string, FsExtension>();
@@ -150,12 +162,16 @@ export async function fileSize(uri: vscode.Uri): Promise<number> {
     return (await (ext ? ext.provider.stat(uri) : vscode.workspace.fs.stat(uri))).size;
 }
 
-export async function readBytes(uri: vscode.Uri): Promise<Buffer> {
+export async function readBytes(uri: vscode.Uri, watch?: TransferWatch): Promise<Buffer> {
     if (uri.scheme === 'file') {
         return fsp.readFile(uri.fsPath);
     }
     const ext = fsExtension(uri);
-    const bytes = ext ? await ext.provider.readFile(uri) : await vscode.workspace.fs.readFile(uri);
+    const bytes = ext
+        ? watch && ext.readFileWatched
+            ? await ext.readFileWatched(uri, watch)
+            : await ext.provider.readFile(uri)
+        : await vscode.workspace.fs.readFile(uri);
     return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }
 

@@ -118,6 +118,11 @@
         "category": "Twin Pane"
       },
       {
+        "command": "twinPane.tasks",
+        "title": "Running Operations",
+        "category": "Twin Pane"
+      },
+      {
         "command": "twinPane.panelKey",
         "title": "Panel Key (handled by the file manager)",
         "category": "Twin Pane"
@@ -217,6 +222,11 @@
       {
         "command": "twinPane.settings",
         "key": "f9",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.tasks",
+        "key": "f10",
         "when": "twinPane.focused"
       },
       {
@@ -398,6 +408,10 @@
         },
         {
           "command": "twinPane.attributes",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.tasks",
           "when": "false"
         },
         {
