@@ -8,7 +8,10 @@ import { formatBytes, withTimeout } from './util';
 export interface SourceItem {
     label: string;
     description?: string;
+    /** Also used to highlight the source the pane is in, as its root. */
     uri: vscode.Uri;
+    /** Where to go when picked, if not `uri` - e.g. the home folder on a server, known after connecting. */
+    resolve?(): Promise<vscode.Uri>;
 }
 
 /**

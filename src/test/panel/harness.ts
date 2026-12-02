@@ -83,6 +83,7 @@ export function dialogDefaults(fields: any[]): Record<string, string | boolean> 
                 out[f.id] = f.value ?? false;
                 break;
             case 'group':
+            case 'row':
                 Object.assign(out, dialogDefaults(f.fields));
                 break;
             case 'tabs':
@@ -95,12 +96,12 @@ export function dialogDefaults(fields: any[]): Record<string, string | boolean> 
     return out;
 }
 
-/** All fields of a spec, flattened through groups and tabs. */
+/** All fields of a spec, flattened through groups, rows and tabs. */
 export function allFields(fields: any[]): any[] {
     const out: any[] = [];
     for (const f of fields) {
         out.push(f);
-        if (f.kind === 'group') {
+        if (f.kind === 'group' || f.kind === 'row') {
             out.push(...allFields(f.fields));
         } else if (f.kind === 'tabs') {
             for (const t of f.tabs) {

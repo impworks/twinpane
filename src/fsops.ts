@@ -1,14 +1,24 @@
 import * as vscode from 'vscode';
 import * as u from './uriUtil';
-import { isDirStat, readBytes, tryStat } from './fsx';
+import { fsExtension, isDirStat, isRemote, listDir, readBytes, TransferWatch, tryStat } from './fsx';
 import { Cancelled } from './util';
+import { sameRemote } from './remote/uri';
+import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
+import { Transform } from 'stream';
+import { pipeline } from 'stream/promises';
 import type { Stats } from 'fs';
 import type { ArchiveManager } from './archive/manager';
 import { isArchiveUri, parseArchiveUri } from './archive/uri';
+import type { OpProgress } from './tasks';
 
-type Progress = vscode.Progress<{ message?: string; increment?: number }>;
+type Progress = OpProgress;
+
+/** Local files from this size on are copied as a stream (progress, cancellation), smaller ones natively. */
+const STREAM_FROM = 4 * 1024 * 1024;
+
+const ignore = () => undefined;
 
 /** What to do when a target file already exists. */
 export type ConflictStrategy = 'ask' | 'skip' | 'overwrite' | 'overwriteNewer' | 'rename';
@@ -74,40 +84,225 @@ function needArchives(archives: ArchiveManager | undefined): ArchiveManager {
 }
 
 /** Writes a file and keeps its modification time (workspace.fs.copy would not). */
-async function writeWithTime(uri: vscode.Uri, data: Uint8Array, mtime: number, archives?: ArchiveManager): Promise<void> {
+async function writeWithTime(
+    uri: vscode.Uri,
+    data: Uint8Array,
+    mtime: number,
+    archives?: ArchiveManager,
+    watch?: TransferWatch,
+): Promise<void> {
     if (isArchiveUri(uri)) {
         await needArchives(archives).writeFile(uri, data, { create: true, overwrite: true }, mtime);
     } else if (uri.scheme === 'file') {
         await fsp.writeFile(uri.fsPath, data);
-        await fsp.utimes(uri.fsPath, new Date(), new Date(mtime)).catch(() => undefined);
+        await fsp.utimes(uri.fsPath, new Date(), new Date(mtime)).catch(ignore);
+    } else if (fsExtension(uri)) {
+        const ext = fsExtension(uri)!;
+        if (watch && ext.writeFileWatched) {
+            await ext.writeFileWatched(uri, data, watch);
+        } else {
+            await ext.provider.writeFile(uri, data, { create: true, overwrite: true });
+        }
+        await ext.setMtime(uri, mtime).catch(ignore);
     } else {
         await vscode.workspace.fs.writeFile(uri, data);
     }
 }
 
 /**
- * workspace.fs.copy keeps the modification times of files on Windows (CopyFileW), but not
- * on Linux and macOS, and nowhere for folders. So they are copied from the source tree
- * afterwards; folders after their content, as creating the content changes them. Symbolic
- * links are neither followed nor changed. Errors are ignored, like in writeWithTime.
+ * Reads a file; for archives this may ask for the password. `watch` reports the bytes
+ * received from a server and stops the download when cancelled.
  */
-async function copyTimes(src: string, dest: string): Promise<void> {
-    const st = await fsp.lstat(src).catch(() => undefined);
-    if (!st || st.isSymbolicLink()) {
+export async function readAny(uri: vscode.Uri, archives?: ArchiveManager, watch?: TransferWatch): Promise<Buffer> {
+    return isArchiveUri(uri) ? needArchives(archives).readFile(uri) : readBytes(uri, watch);
+}
+
+/**
+ * Bytes of file data in `uris` and everything inside them; links are not followed on the
+ * local file system. Items that cannot be read count as empty.
+ */
+export async function measure(uris: vscode.Uri[], token: vscode.CancellationToken): Promise<number> {
+    let total = 0;
+    const walk = async (uri: vscode.Uri): Promise<void> => {
+        if (token.isCancellationRequested) {
+            throw new Cancelled();
+        }
+        if (uri.scheme === 'file') {
+            const st = await fsp.lstat(uri.fsPath).catch(ignore);
+            if (st?.isDirectory()) {
+                const items = await fsp.readdir(uri.fsPath, { withFileTypes: true }).catch(() => [] as fs.Dirent[]);
+                // Sizes of the files at once, then the folders one by one
+                const sizes = await Promise.all(
+                    items.filter(d => d.isFile()).map(d => fsp.lstat(path.join(uri.fsPath, d.name)).then(s => s.size, () => 0)),
+                );
+                total += sizes.reduce((a, b) => a + b, 0);
+                for (const d of items.filter(d => d.isDirectory())) {
+                    await walk(vscode.Uri.joinPath(uri, d.name));
+                }
+            } else if (st?.isFile()) {
+                total += st.size;
+            }
+            return;
+        }
+        const st = await tryStat(uri);
+        if (st && isDirStat(st)) {
+            for (const item of await listDir(uri).catch(() => [])) {
+                await walk(vscode.Uri.joinPath(uri, item.name));
+            }
+        } else if (st) {
+            total += st.size;
+        }
+    };
+    for (const uri of uris) {
+        await walk(uri);
+    }
+    return total;
+}
+
+/** Number of files and folders in `paths`, including themselves (local file system). */
+async function countLocal(paths: string[], token: vscode.CancellationToken): Promise<number> {
+    let n = 0;
+    const walk = async (p: string): Promise<void> => {
+        if (token.isCancellationRequested) {
+            throw new Cancelled();
+        }
+        n++;
+        const st = await fsp.lstat(p).catch(ignore);
+        if (st?.isDirectory()) {
+            for (const name of await fsp.readdir(p).catch(() => [] as string[])) {
+                await walk(path.join(p, name));
+            }
+        }
+    };
+    for (const p of paths) {
+        await walk(p);
+    }
+    return n;
+}
+
+/**
+ * Deletes a local file or folder tree permanently, one item at a time, so it can be
+ * cancelled and shows progress (one per item). Links are removed, never followed.
+ */
+async function removeLocal(p: string, token: vscode.CancellationToken, progress: Progress): Promise<void> {
+    if (token.isCancellationRequested) {
+        throw new Cancelled();
+    }
+    const st = await fsp.lstat(p).catch((e: NodeJS.ErrnoException) => {
+        if (e.code === 'ENOENT') {
+            return undefined; // already gone
+        }
+        throw e;
+    });
+    if (!st) {
+        progress.advance?.(1);
         return;
     }
     if (st.isDirectory()) {
-        const names = await fsp.readdir(src).catch(() => [] as string[]);
-        for (const name of names) {
-            await copyTimes(path.join(src, name), path.join(dest, name));
+        for (const name of await fsp.readdir(p)) {
+            await removeLocal(path.join(p, name), token, progress);
         }
+        await fsp.rmdir(p);
+    } else if (st.isSymbolicLink()) {
+        await fsp.unlink(p); // also directory junctions and links to folders
+    } else {
+        // force: also read-only files on Windows
+        await fsp.rm(p, { force: true });
     }
-    await fsp.utimes(dest, st.atime, st.mtime).catch(() => undefined);
+    progress.advance?.(1);
 }
 
-/** Reads a file; for archives this may ask for the password. */
-export async function readAny(uri: vscode.Uri, archives?: ArchiveManager): Promise<Buffer> {
-    return isArchiveUri(uri) ? needArchives(archives).readFile(uri) : readBytes(uri);
+/** State of one copyLocal run. */
+interface LocalCopy {
+    token: vscode.CancellationToken;
+    progress: Progress;
+}
+
+/**
+ * Copies a local file or folder tree with progress in bytes. Large files are streamed, so a
+ * copy can be cancelled in the middle of a file (the partial file is removed); small ones use
+ * the native copy, which keeps attributes. Modification times are kept, also of folders (after
+ * their content, as creating it changes them); links are copied as links.
+ */
+async function copyLocal(src: string, dest: string, t: LocalCopy): Promise<void> {
+    const st = await fsp.lstat(src);
+    if (st.isSymbolicLink()) {
+        const target = await fsp.readlink(src);
+        let type: 'file' | 'dir' | 'junction' = 'file';
+        if ((await fsp.stat(src).catch(ignore))?.isDirectory()) {
+            // Junctions (and links made as such) have absolute targets; relative ones are directory links
+            type = process.platform === 'win32' && path.isAbsolute(target) ? 'junction' : 'dir';
+        }
+        await fsp.symlink(target, dest, type);
+    } else if (st.isDirectory()) {
+        await fsp.mkdir(dest);
+        for (const name of await fsp.readdir(src)) {
+            if (t.token.isCancellationRequested) {
+                throw new Cancelled();
+            }
+            await copyLocal(path.join(src, name), path.join(dest, name), t);
+        }
+        await fsp.utimes(dest, st.atime, st.mtime).catch(ignore);
+    } else {
+        if (st.size < STREAM_FROM) {
+            await fsp.copyFile(src, dest);
+            t.progress.advance?.(st.size);
+        } else {
+            await streamCopy(src, dest, st, t);
+        }
+        await fsp.utimes(dest, st.atime, st.mtime).catch(ignore);
+    }
+}
+
+async function streamCopy(src: string, dest: string, st: Stats, t: LocalCopy): Promise<void> {
+    const input = fs.createReadStream(src, { highWaterMark: 1024 * 1024 });
+    const count = new Transform({
+        transform(chunk: Buffer, _enc, done) {
+            t.progress.advance?.(chunk.length);
+            done(null, chunk);
+        },
+    });
+    const output = fs.createWriteStream(dest, { mode: st.mode });
+    const stop = t.token.onCancellationRequested(() => input.destroy(new Cancelled()));
+    try {
+        await pipeline(input, count, output);
+    } catch (e) {
+        await fsp.rm(dest, { force: true }).catch(ignore);
+        throw t.token.isCancellationRequested ? new Cancelled() : e;
+    } finally {
+        stop.dispose();
+    }
+    // The mode of a new file is reduced by the umask; on Windows this keeps "read-only"
+    await fsp.chmod(dest, st.mode).catch(ignore);
+}
+
+/** Device of a local item, or of its nearest existing parent folder. */
+async function deviceOf(uri: vscode.Uri): Promise<number | undefined> {
+    for (let p: vscode.Uri | undefined = uri; p; p = u.parentOf(p)) {
+        const st = await fsp.stat(p.fsPath).catch(ignore);
+        if (st) {
+            return st.dev;
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Whether moving `src` to `dest` is a rename on the same file system, archive or server,
+ * which takes no time per byte.
+ */
+async function isRename(src: vscode.Uri, dest: vscode.Uri): Promise<boolean> {
+    if (isArchiveUri(src) || isArchiveUri(dest)) {
+        return sameArchive(src, dest);
+    }
+    if (isRemote(src) || isRemote(dest)) {
+        return sameRemote(src, dest);
+    }
+    if (src.scheme === 'file' && dest.scheme === 'file') {
+        const [a, b] = await Promise.all([deviceOf(src), deviceOf(dest)]);
+        return a !== undefined && a === b;
+    }
+    return src.scheme === dest.scheme;
 }
 
 export async function createDirectoryAny(uri: vscode.Uri, archives?: ArchiveManager): Promise<void> {
@@ -134,35 +329,56 @@ async function deleteAny(uri: vscode.Uri, recursive: boolean, archives?: Archive
     }
 }
 
+/** State of one copyTree run. */
+interface TreeCopy {
+    archives: ArchiveManager | undefined;
+    token: vscode.CancellationToken;
+    progress: Progress;
+}
+
 /**
- * Copy where an archive is involved. Between archives the archive manager copies itself;
- * between an archive and a folder, the tree is walked and modification times are kept.
+ * Copy where an archive or a remote server is involved. Between archives the archive
+ * manager copies itself; otherwise the tree is walked and modification times are kept.
  */
-async function copyTree(
-    src: vscode.Uri,
-    dest: vscode.Uri,
-    overwrite: boolean,
-    archives: ArchiveManager | undefined,
-    token: vscode.CancellationToken,
-): Promise<void> {
+async function copyTree(src: vscode.Uri, dest: vscode.Uri, overwrite: boolean, t: TreeCopy): Promise<void> {
     if (isArchiveUri(src) && isArchiveUri(dest)) {
-        await needArchives(archives).copy(src, dest, { overwrite });
+        await needArchives(t.archives).copy(src, dest, { overwrite });
+        if (t.progress.advance) {
+            t.progress.advance(await measure([src], t.token));
+        }
         return;
     }
-    if (overwrite && (await tryStat(dest))) {
-        await deleteAny(dest, true, archives);
-    }
     const st = await vscode.workspace.fs.stat(src);
-    if (isDirStat(st)) {
-        await createDirectoryAny(dest, archives);
+    const isDir = isDirStat(st);
+    if (overwrite && (await tryStat(dest))) {
+        await deleteAny(dest, true, t.archives);
+    }
+    if (isDir) {
+        await createDirectoryAny(dest, t.archives);
         for (const [name] of await vscode.workspace.fs.readDirectory(src)) {
-            if (token.isCancellationRequested) {
+            if (t.token.isCancellationRequested) {
                 throw new Cancelled();
             }
-            await copyTree(vscode.Uri.joinPath(src, name), vscode.Uri.joinPath(dest, name), false, archives, token);
+            await copyTree(vscode.Uri.joinPath(src, name), vscode.Uri.joinPath(dest, name), false, t);
         }
     } else {
-        await writeWithTime(dest, await readAny(src, archives), st.mtime, archives);
+        // Bytes are counted where they take time: sent to a server, else received from one,
+        // else once the file is written
+        const watch: TransferWatch = {
+            onBytes: n => t.progress.advance?.(n),
+            check: () => {
+                if (t.token.isCancellationRequested) {
+                    throw new Cancelled();
+                }
+            },
+        };
+        const upload = isRemote(dest);
+        const download = !upload && isRemote(src);
+        const data = await readAny(src, t.archives, download ? watch : undefined);
+        await writeWithTime(dest, data, st.mtime, t.archives, upload ? watch : undefined);
+        if (!upload && !download) {
+            t.progress.advance?.(data.length);
+        }
     }
 }
 
@@ -186,6 +402,23 @@ export async function transfer(
     const fs = vscode.workspace.fs;
     const result: TransferResult = { done: 0, skipped: 0 };
     let strategy = options.strategy;
+    // Progress in bytes, unless the items are only renamed (moved on the same file system)
+    const renaming = kind === 'move' && sources.length > 0 && (await isRename(sources[0], target));
+    if (progress.total) {
+        if (renaming) {
+            progress.total(sources.length > 1 ? sources.length : undefined, 'items');
+        } else {
+            progress.total(undefined, 'bytes');
+            progress.report({ message: 'Counting...' });
+            progress.total(await measure(sources, token), 'bytes');
+        }
+    }
+    /** Skipped data counts as done, so the progress reaches the end. */
+    const skip = async (src: vscode.Uri) => {
+        if (!renaming && progress.advance) {
+            progress.advance(await measure([src], token));
+        }
+    };
 
     const decide = async (conflict: ConflictInfo): Promise<ConflictAction> => {
         switch (strategy) {
@@ -210,7 +443,12 @@ export async function transfer(
         if (token.isCancellationRequested) {
             throw new Cancelled();
         }
-        const viaArchive = isArchiveUri(src) || isArchiveUri(dest);
+        const remote = isRemote(src) || isRemote(dest);
+        const inArchive = isArchiveUri(src) || isArchiveUri(dest);
+        // Walked file by file, keeping times (workspace.fs.copy would not, between schemes);
+        // only a move on the same server is a plain rename
+        const viaTree = inArchive || (remote && !(kind === 'move' && sameRemote(src, dest)));
+        const local = src.scheme === 'file' && dest.scheme === 'file';
         if (u.isSame(src, dest)) {
             if (kind === 'move' && src.path !== dest.path) {
                 // Case-only rename on a case-insensitive file system
@@ -242,13 +480,14 @@ export async function transfer(
                         }
                     };
                     // Children moved out of / into an archive are deleted after it was written
-                    await (viaArchive && options.archives ? options.archives.afterCommit(removeIfEmpty) : removeIfEmpty());
+                    await (inArchive && options.archives ? options.archives.afterCommit(removeIfEmpty) : removeIfEmpty());
                 }
                 return;
             }
             const action = await decide({ src, dest, srcStat, destStat });
             if (action === 'skip') {
                 result.skipped++;
+                await skip(src);
                 return;
             }
             if (action === 'rename') {
@@ -257,18 +496,28 @@ export async function transfer(
             }
         }
         const overwrite = !!destStat;
-        if (!viaArchive) {
+        if (local && !renaming) {
+            // A copy, or a move to another drive: copied with progress, then the source is removed
+            if (overwrite) {
+                await fsp.rm(dest.fsPath, { recursive: true, force: true });
+            }
+            await copyLocal(src.fsPath, dest.fsPath, { token, progress });
+            if (kind === 'move') {
+                await fsp.rm(src.fsPath, { recursive: true, force: true });
+            }
+        } else if (!viaTree) {
             await (kind === 'copy' ? fs.copy(src, dest, { overwrite }) : fs.rename(src, dest, { overwrite }));
-            if (kind === 'copy' && src.scheme === 'file' && dest.scheme === 'file') {
-                await copyTimes(src.fsPath, dest.fsPath);
+            if (!renaming && progress.advance) {
+                progress.advance(await measure([dest], token));
             }
         } else if (kind === 'move' && sameArchive(src, dest)) {
             await needArchives(options.archives).rename(src, dest, { overwrite });
         } else {
-            await copyTree(src, dest, overwrite, options.archives, token);
+            await copyTree(src, dest, overwrite, { archives: options.archives, token, progress });
             if (kind === 'move') {
+                const removeSources = () => deleteAny(src, true, options.archives);
                 // Only after the target archive was written, so a failure cannot lose data
-                await needArchives(options.archives).afterCommit(() => deleteAny(src, true, options.archives));
+                await (inArchive && options.archives ? options.archives.afterCommit(removeSources) : removeSources());
             }
         }
         result.done++;
@@ -278,6 +527,9 @@ export async function transfer(
     for (const src of sources) {
         const dest = intoDir ? vscode.Uri.joinPath(target, u.basename(src)) : target;
         await one(src, dest);
+        if (renaming) {
+            progress.advance?.(1);
+        }
         progress.report({ increment: step });
     }
     return result;
@@ -290,6 +542,15 @@ export async function deleteItems(
     token: vscode.CancellationToken,
     archives?: ArchiveManager,
 ): Promise<void> {
+    // Permanently from the local disk: item by item, with progress and cancellation
+    const local = !useTrash && uris.every(x => x.scheme === 'file');
+    if (local && progress.total) {
+        progress.total(undefined, 'items');
+        progress.report({ message: 'Counting...' });
+        progress.total(await countLocal(uris.map(x => x.fsPath), token), 'items');
+    } else {
+        progress.total?.(uris.length > 1 ? uris.length : undefined, 'items');
+    }
     const step = 100 / Math.max(1, uris.length);
     for (const uri of uris) {
         if (token.isCancellationRequested) {
@@ -298,8 +559,13 @@ export async function deleteItems(
         progress.report({ message: u.displayPath(uri) });
         if (isArchiveUri(uri)) {
             await deleteAny(uri, true, archives);
+        } else if (local) {
+            await removeLocal(uri.fsPath, token, progress);
         } else {
             await vscode.workspace.fs.delete(uri, { recursive: true, useTrash });
+        }
+        if (!local) {
+            progress.advance?.(1);
         }
         progress.report({ increment: step });
     }

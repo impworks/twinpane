@@ -4,7 +4,7 @@ import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import * as u from './uriUtil';
-import { Entry, isDirStat, readEntries, tryStat } from './fsx';
+import { Entry, isDirStat, isRemote, largeFileLimit, readEntries, tryStat } from './fsx';
 import {
     ConflictAction,
     ConflictAnswer,
@@ -37,7 +37,17 @@ import { ArchiveManager, ArchiveWriteSettings, readOnlyMessage } from './archive
 import { ExternalTools, ToolId, TOOLS, ToolStatus } from './tools';
 import { archiveUri, isArchiveUri, parseArchiveUri } from './archive/uri';
 import { IconResolver, IconThemeLocation, locateIconTheme } from './icons';
-import { DATE_PATTERN, formatBytes, formatDate, parseDate, showError } from './util';
+import {
+    Cancelled,
+    DATE_PATTERN,
+    errorMessage,
+    formatBytes,
+    formatDate,
+    parseDate,
+    pendingStateWrites,
+    queueStateWrite,
+    showError,
+} from './util';
 import { attributeProvider, AttrId, ItemProps, PropsChange, TimeId } from './attributes';
 import {
     EditedSlot,
@@ -52,12 +62,17 @@ import {
     toEdited,
     toStored,
 } from './shortcuts';
+import { checkKeyFile, RemoteManager, RemotePrompts } from './remote/manager';
+import { AuthMethod, Connection, CONNECTION_TYPES, ConnectionStore, ConnectionType } from './remote/connections';
+import { remoteId } from './remote/uri';
+import { StubSpec, Task, TaskManager, TaskSpec } from './tasks';
 
 export interface Services {
     context: vscode.ExtensionContext;
     sources: SourceRegistry;
     archives: ArchiveManager;
     tools: ExternalTools;
+    remote: RemoteManager;
 }
 
 /** Cursor and selection as reported by the webview. */
@@ -82,7 +97,8 @@ interface PaneView {
 
 /**
  * A field is enabled only while the value of field `id` is (`in`) or is not (`notIn`) one of
- * the given values. Disabled fields have no value for other conditions.
+ * the given values. Disabled fields have no value for other conditions. With `show` instead
+ * of `when`, the field is also hidden while a condition is not met.
  */
 interface Condition {
     id: string;
@@ -109,10 +125,22 @@ type DialogField =
           /** Regular expression (case-insensitive) the value must match. */
           pattern?: string;
           when?: Condition[];
+          show?: Condition[];
           /** Replaces the extension when select `id` changes; `map` gives the extension per value. */
           extensionFrom?: { id: string; map: Record<string, string> };
+          /** A button next to the input, e.g. "Browse..."; reported like status field actions. */
+          button?: { id: string; label: string; title?: string };
       }
-    | { kind: 'password'; id: string; label?: string; value?: string; required?: boolean; when?: Condition[] }
+    | {
+          kind: 'password';
+          id: string;
+          label?: string;
+          value?: string;
+          required?: boolean;
+          placeholder?: string;
+          when?: Condition[];
+          show?: Condition[];
+      }
     | {
           kind: 'select';
           id: string;
@@ -135,12 +163,15 @@ type DialogField =
           disabled?: boolean;
           title?: string;
           when?: Condition[];
+          show?: Condition[];
           /** A button next to the checkbox, e.g. "Configure..." */
           button?: { label: string; disabled?: boolean; title?: string };
       }
     | { kind: 'message'; text: string; muted?: boolean; mono?: boolean; error?: boolean }
     | { kind: 'info'; rows: [string, string][] }
     | { kind: 'group'; label: string; fields: DialogField[]; columns?: number }
+    /** Fields side by side, labels above the inputs; `widths` are relative (e.g. [3, 1]). */
+    | { kind: 'row'; fields: DialogField[]; widths?: number[] }
     | {
           kind: 'tabs';
           tabs: { id: string; label: string; fields: DialogField[] }[];
@@ -148,7 +179,8 @@ type DialogField =
           active?: string;
       }
     | StatusField
-    | ShortcutsField;
+    | ShortcutsField
+    | ListField;
 
 /**
  * Editor of the folder shortcuts: slot buttons, the folders of the selected slot (add,
@@ -172,6 +204,29 @@ interface ShortcutsUpdate {
 }
 
 /**
+ * Items with buttons, e.g. the server connections. Like StatusField, buttons keep the dialog
+ * open; an item button is reported as "action:itemId", a list button as "action".
+ */
+interface ListField {
+    kind: 'list';
+    id: string;
+    label?: string;
+    /** Shown when there are no items. */
+    empty: string;
+    items: {
+        id: string;
+        label: string;
+        description?: string;
+        /** A status line under the item, e.g. the result of a connection test. */
+        status?: string;
+        state?: 'ok' | 'error' | 'busy';
+    }[];
+    itemActions: { id: string; label: string; title?: string }[];
+    /** With `menu`, the button opens a dropdown; a choice is reported as "action:choiceId". */
+    actions: { id: string; label: string; title?: string; menu?: { id: string; label: string }[] }[];
+}
+
+/**
  * A status line with action buttons. Clicking a button does not close the dialog: the host
  * gets the action (see `dialog`) and may replace the field with an updated one.
  */
@@ -189,14 +244,34 @@ interface StatusField {
     actions?: { id: string; label: string; title?: string }[];
 }
 
-/** Updates a field of the open dialog: a status field is replaced, a shortcuts field takes a path. */
-type DialogUpdate = StatusField | ShortcutsUpdate;
+/** The result line next to the footer button of a dialog (see DialogSpec.footer). */
+interface FooterUpdate {
+    kind: 'footer';
+    id: string;
+    state: 'ok' | 'error' | 'busy';
+    text: string;
+}
 
 /**
- * Runs an action of a field (status field button, "Browse..." of the shortcuts field);
- * `update` changes a field of the open dialog; `value` is sent along by some actions.
+ * Updates a field of an open dialog: a status or list field is replaced, a shortcuts field
+ * takes a path, the footer gets a result line.
  */
-type DialogActionHandler = (field: string, action: string, update: (field: DialogUpdate) => void, value?: string) => Promise<void>;
+type DialogUpdate = StatusField | ListField | ShortcutsUpdate | FooterUpdate;
+
+/**
+ * Runs an action of a field (status / list field button, "Browse..." of a text or shortcuts
+ * field, the footer button); `update` changes a field of the open dialog, `setValue` changes
+ * the value of an input; `value` is sent along by some actions, `values` (all inputs, like
+ * DialogResult.values) by the footer button.
+ */
+type DialogActionHandler = (
+    field: string,
+    action: string,
+    update: (field: DialogUpdate) => void,
+    setValue: (field: string, value: string) => void,
+    value?: string,
+    values?: Record<string, string | boolean>,
+) => Promise<void>;
 
 interface DialogSpec {
     title: string;
@@ -208,6 +283,12 @@ interface DialogSpec {
      */
     loading?: string;
     fields: DialogField[];
+    /**
+     * A button in the bottom left corner that keeps the dialog open, e.g. "Test". It is
+     * reported as action `id` of field `id`, with the current values; a FooterUpdate with the
+     * same id shows a result line next to it (the button is disabled while "busy").
+     */
+    footer?: { id: string; label: string; title?: string };
     /** The first button marked primary is triggered by Enter; Escape or id "cancel" cancels. */
     buttons: { id: string; label: string; primary?: boolean; danger?: boolean }[];
 }
@@ -246,6 +327,23 @@ const FILTER_FIELD: DialogField = {
 };
 
 type SearchLocation = 'subfolders' | 'current' | 'selected';
+
+/** A host key and the server it belongs to. */
+interface HostKeyOf {
+    host: string;
+    port: number;
+    hostKey?: string;
+}
+
+/** Same server: a different one has a different host key. */
+function sameHost(a: { host: string; port: number }, b: { host: string; port: number }): boolean {
+    return a.host.toLowerCase() === b.host.toLowerCase() && a.port === b.port;
+}
+
+/** The password or passphrase typed in the connection dialog; not trimmed (spaces can be part of it). */
+function typedSecret(values: Record<string, string | boolean>, auth: AuthMethod): string {
+    return String((auth === 'password' ? values.password : values.passphrase) ?? '');
+}
 
 // ----------------------------------------------------------- view settings
 
@@ -318,7 +416,7 @@ type Inbound =
     | { type: 'pickSource'; pane: number; index: number }
     | { type: 'command'; id: string }
     | { type: 'dialogResult'; id: number; result?: DialogResult }
-    | { type: 'dialogAction'; id: number; field: string; action: string; value?: string }
+    | { type: 'dialogAction'; id: number; field: string; action: string; value?: string; values?: Record<string, string | boolean> }
     /** Right Ctrl+N */
     | { type: 'openShortcut'; slot: number }
     /** Left Ctrl+Shift+N */
@@ -326,7 +424,9 @@ type Inbound =
     /** A folder chosen in the menu of a folder shortcut (see showShortcuts). */
     | { type: 'pickShortcut'; pane: number; slot: number; index: number }
     /** "Edit list..." in the menu of a folder shortcut. */
-    | { type: 'editShortcuts'; slot: number };
+    | { type: 'editShortcuts'; slot: number }
+    /** Cancel a running task (confirmed in the task list, F10). */
+    | { type: 'cancelTask'; id: number };
 
 interface NavOptions {
     /** Name to put the cursor on. */
@@ -346,8 +446,10 @@ const FOCUS_CONTEXT = 'twinPane.focused';
 export class FileManagerPanel {
     static current: FileManagerPanel | undefined;
     static readonly viewType = 'twinPane.view';
-    /** Pending globalState writes of all panels, see saveState(). */
-    static saving: Promise<void> = Promise.resolve();
+    /** Pending globalState writes, see queueStateWrite(). */
+    static get saving(): Promise<void> {
+        return pendingStateWrites();
+    }
 
     private readonly paths: vscode.Uri[];
     private readonly listings: Map<string, Entry>[] = [new Map(), new Map()];
@@ -375,6 +477,16 @@ export class FileManagerPanel {
     private readonly ready: Promise<void>;
     private markReady: () => void = () => undefined;
     private readonly disposables: vscode.Disposable[] = [];
+    /** Operations running in the background (task list, F10). */
+    private readonly tasks = new TaskManager();
+    /** Sends the progress of the tasks to the webview while there are any. */
+    private tasksTimer: ReturnType<typeof setInterval> | undefined;
+    /** Archive changes run one after the other: the archive manager has one batch at a time. */
+    private archiveQueue: Promise<unknown> = Promise.resolve();
+    /** Per pane: increased by every navigation, so an older one finishing late is dropped. */
+    private readonly navSeq = [0, 0];
+    /** Per pane: the folder being read by the latest navigation, until it is shown. */
+    private readonly navTarget: (vscode.Uri | undefined)[] = [undefined, undefined];
 
     static show(services: Services): void {
         if (this.current) {
@@ -419,8 +531,11 @@ export class FileManagerPanel {
             }),
             // Icon themes have light / high contrast variants
             vscode.window.onDidChangeActiveColorTheme(() => this.reloadIcons().catch(showError)),
+            this.tasks.onDidChange(() => this.tasksChanged()),
+            this.tasks,
         );
         services.archives.passwordPrompt = this.askPassword;
+        services.remote.prompts = this.remotePrompts;
     }
 
     private dispose(): void {
@@ -428,8 +543,16 @@ export class FileManagerPanel {
         if (this.services.archives.passwordPrompt === this.askPassword) {
             this.services.archives.passwordPrompt = undefined;
         }
+        if (this.services.remote.prompts === this.remotePrompts) {
+            this.services.remote.prompts = undefined;
+        }
         this.cancelDialogs();
         void vscode.commands.executeCommand('setContext', FOCUS_CONTEXT, false);
+        if (this.tasksTimer) {
+            clearInterval(this.tasksTimer);
+            this.tasksTimer = undefined;
+        }
+        // Also cancels the running tasks
         this.disposables.forEach(d => d.dispose());
     }
 
@@ -450,14 +573,8 @@ export class FileManagerPanel {
         this.saveState(PATHS_KEY, () => this.paths.map(p => p.toString()));
     }
 
-    /**
-     * Writes to globalState one at a time. VS Code echoes every write back and replaces the
-     * whole local state with it, so a write made while an earlier one is still in flight can
-     * be reverted by the stale echo. `value` is read when the write starts, so it is current.
-     */
     private saveState(key: string, value: () => unknown): void {
-        const state = this.services.context.globalState;
-        FileManagerPanel.saving = FileManagerPanel.saving.then(() => state.update(key, value())).catch(() => undefined);
+        void queueStateWrite(this.services.context.globalState, key, value);
     }
 
     private updateFocusContext(): void {
@@ -491,6 +608,106 @@ export class FileManagerPanel {
         }
         await this.loadIcons();
         await this.refreshAll();
+    }
+
+    // ------------------------------------------------------------------ tasks
+
+    /** Runs `fn` as a background task (see TaskManager.run); its errors are thrown as usual. */
+    private runTask<T>(spec: TaskSpec, fn: (task: Task) => Promise<T>): Promise<T> {
+        return this.tasks.run(spec, fn);
+    }
+
+    /**
+     * Runs `fn` in an archive batch (see ArchiveManager.batch) once the archive operations
+     * started before have ended; `needed` false runs it directly. Meanwhile the task says
+     * what it waits for.
+     */
+    private async archiveBatch<T>(
+        needed: boolean,
+        task: Task | undefined,
+        fn: () => Promise<T>,
+        opts: Parameters<ArchiveManager['batch']>[1] = {},
+    ): Promise<T> {
+        if (!needed) {
+            return fn();
+        }
+        const before = this.archiveQueue;
+        const run = (async () => {
+            await before.catch(() => undefined);
+            task?.check();
+            return this.services.archives.batch(fn, opts);
+        })();
+        this.archiveQueue = run.catch(() => undefined);
+        task?.report({ message: 'Waiting for another archive operation...' });
+        return run;
+    }
+
+    /** A task started or ended: the panes and the task list change. */
+    private tasksChanged(): void {
+        this.postTasks();
+        if (this.tasks.size && !this.tasksTimer) {
+            this.tasksTimer = setInterval(() => this.postTasks(), 500);
+        } else if (!this.tasks.size && this.tasksTimer) {
+            clearInterval(this.tasksTimer);
+            this.tasksTimer = undefined;
+        }
+    }
+
+    /** The tasks with their progress, and what they block or create in the folder of each pane. */
+    private postTasks(): void {
+        this.post({
+            type: 'tasks',
+            tasks: this.tasks.list().map(t => t.view()),
+            panes: [0, 1].map(i => {
+                const f = this.tasks.folder(this.paths[i], name => this.listedName(i, name));
+                return { ...f, stubs: f.stubs.map(s => ({ ...s, icon: this.icons.resolve(s.name, s.dir) })) };
+            }),
+        });
+    }
+
+    /** The name of an item of the listing, which may differ in case on Windows and macOS. */
+    private listedName(pane: number, name: string): string | undefined {
+        const listing = this.listings[pane];
+        if (listing.has(name)) {
+            return name;
+        }
+        if (this.paths[pane].scheme === 'file' && process.platform !== 'linux') {
+            const lower = name.toLowerCase();
+            for (const n of listing.keys()) {
+                if (n.toLowerCase() === lower) {
+                    return n;
+                }
+            }
+        }
+        return undefined;
+    }
+
+    /** The item is part of a running task: it cannot be selected, opened or changed. */
+    private isBlocked(pane: number, name: string): boolean {
+        return !!this.tasks.size && !!this.tasks.blocking(vscode.Uri.joinPath(this.paths[pane], name));
+    }
+
+    /** F10: the list of running tasks (shown by the webview, which has their state). */
+    showTasks(): void {
+        this.post({ type: 'showTasks' });
+    }
+
+    /** "Copy foo.dat", "Delete 3 items". */
+    private taskTitle(verb: string, names: string[]): string {
+        return `${verb} ${names.length === 1 ? names[0] : `${names.length} items`}`;
+    }
+
+    /** Stubs for items of pane `src` arriving at `target` (see resolveTarget). */
+    private stubsFor(src: number, names: string[], target: vscode.Uri, intoDir: boolean): StubSpec[] {
+        return names.map(n => {
+            const e = this.listings[src].get(n);
+            return { uri: intoDir ? vscode.Uri.joinPath(target, n) : target, dir: !!e?.dir, size: e?.size };
+        });
+    }
+
+    /** Refresh after a background operation: `opts` only apply if the pane still shows `was`. */
+    private async refreshAfter(pane: number, was: vscode.Uri, opts: NavOptions = {}): Promise<boolean> {
+        return this.refresh(pane, u.isSame(this.navTarget[pane] ?? this.paths[pane], was) ? opts : {});
     }
 
     // ---------------------------------------------------------------- dialogs
@@ -530,7 +747,13 @@ export class FileManagerPanel {
         pending.forEach(resolve => resolve(undefined));
     }
 
-    private async dialogAction(id: number, field: string, action: string, value?: string): Promise<void> {
+    private async dialogAction(
+        id: number,
+        field: string,
+        action: string,
+        value?: string,
+        values?: Record<string, string | boolean>,
+    ): Promise<void> {
         const handler = this.dialogActions.get(id);
         await handler?.(
             field,
@@ -540,7 +763,13 @@ export class FileManagerPanel {
                     this.post({ type: 'dialogUpdate', id, field: f });
                 }
             },
+            (f, v) => {
+                if (this.dialogs.has(id)) {
+                    this.post({ type: 'dialogSetValue', id, field: f, value: v });
+                }
+            },
             value,
+            values,
         );
     }
 
@@ -582,6 +811,89 @@ export class FileManagerPanel {
             buttons: [{ id: 'ok', label: 'OK', primary: true }, CANCEL],
         });
         return r ? String(r.values.password ?? '') : undefined;
+    };
+
+    /** Text for the large file dialogs: where the limit comes from. */
+    private largeFileNote(limit: number): string {
+        return `Files larger than ${formatBytes(limit)} are confirmed before they are downloaded from a server to be opened. Copying and moving never ask. The limit can be changed in the settings (F9, Servers).`;
+    }
+
+    /** Before a large file is downloaded to be opened (Enter, F4); true: go ahead. */
+    private async confirmLargeOpen(uri: vscode.Uri, size: number | undefined): Promise<boolean> {
+        const limit = largeFileLimit();
+        if (!isRemote(uri) || !limit || size === undefined || size <= limit) {
+            return true;
+        }
+        const r = await this.dialog({
+            title: 'Large file',
+            fields: [
+                { kind: 'message', text: u.displayPath(uri), mono: true },
+                { kind: 'info', rows: [['Size', formatBytes(size)]] },
+                { kind: 'message', text: this.largeFileNote(limit), muted: true },
+            ],
+            buttons: [{ id: 'ok', label: 'Download and open', primary: true }, CANCEL],
+        });
+        return !!r;
+    }
+
+    /** Questions while connecting to a server (see RemoteManager.connect). */
+    private readonly remotePrompts: RemotePrompts = {
+        secret: async (conn, what, wrong) => {
+            const r = await this.dialog({
+                title: `Connect to ${conn.name}`,
+                fields: [
+                    {
+                        kind: 'message',
+                        text: what === 'password' ? `${conn.user}@${conn.host}` : (conn.keyFile ?? ''),
+                        muted: true,
+                        mono: true,
+                    },
+                    ...(wrong ? [{ kind: 'message' as const, text: `Wrong ${what}, please try again.`, error: true }] : []),
+                    { kind: 'password', id: 'secret', label: what === 'password' ? 'Password' : 'Passphrase of the private key' },
+                ],
+                buttons: [{ id: 'ok', label: 'Connect', primary: true }, CANCEL],
+            });
+            return r ? String(r.values.secret ?? '') : undefined;
+        },
+        hostKey: async (conn, key, known) => {
+            const rows: [string, string][] = [
+                ['Server', `${conn.host}:${conn.port}`],
+                ['Key type', key.algorithm],
+                ['Fingerprint', key.fingerprint],
+            ];
+            if (known) {
+                rows.push(['Trusted before', known]);
+            }
+            const r = await this.dialog({
+                title: known ? 'Host key changed' : 'Unknown host key',
+                wide: true,
+                fields: [
+                    known
+                        ? {
+                              kind: 'message',
+                              error: true,
+                              text:
+                                  `The key of ${conn.name} is not the one trusted before. Someone could be intercepting ` +
+                                  'the connection, or the server was reinstalled. Only continue if you know why it changed.',
+                          }
+                        : {
+                              kind: 'message',
+                              text:
+                                  `The authenticity of ${conn.name} cannot be established. Connect only if the ` +
+                                  'fingerprint is the one of your server; it is remembered for later connections.',
+                          },
+                    { kind: 'info', rows },
+                ],
+                // Enter must not accept a changed key
+                buttons: known
+                    ? [
+                          { id: 'trust', label: 'Trust the new key', danger: true },
+                          { id: 'cancel', label: 'Cancel', primary: true },
+                      ]
+                    : [{ id: 'trust', label: 'Trust and connect', primary: true }, CANCEL],
+            });
+            return r?.button === 'trust';
+        },
     };
 
     /** Archive options shared by the "Add files to archive" and "Create archive" dialogs. */
@@ -682,6 +994,10 @@ export class FileManagerPanel {
 
     private async onMessage(m: Inbound): Promise<void> {
         const pane = 'pane' in m && m.pane === 1 ? 1 : 0;
+        if (['activate', 'openExternal', 'up', 'pickSource', 'command', 'ready'].includes(m.type)) {
+            // A user action: a server that failed to connect may be tried again
+            this.services.remote.allowRetry();
+        }
         switch (m.type) {
             case 'ready':
                 // Also sent again if the webview was reloaded
@@ -691,7 +1007,10 @@ export class FileManagerPanel {
                 this.post({ type: 'viewState', panes: this.services.context.globalState.get<PaneView[]>(VIEWS_KEY) });
                 await this.loadIcons();
                 for (const i of [0, 1]) {
-                    if (!(await this.navigate(i, this.paths[i], {}, true))) {
+                    // A server is only reconnected if that needs no question (saved password, known host)
+                    const id = remoteId(this.paths[i]);
+                    const restore = !id || (await this.services.remote.canConnectQuietly(id));
+                    if (!restore || !(await this.navigate(i, this.paths[i], {}, true))) {
                         await this.navigate(i, vscode.Uri.file(os.homedir()));
                     }
                 }
@@ -723,7 +1042,9 @@ export class FileManagerPanel {
             case 'pickSource': {
                 const item = this.sourceItems[m.index];
                 if (item) {
-                    await this.navigate(pane, item.uri, { clearSelection: true });
+                    // e.g. the home folder of a server, known once connected
+                    const uri = item.resolve ? await item.resolve() : item.uri;
+                    await this.navigate(pane, uri, { clearSelection: true });
                 }
                 break;
             }
@@ -740,7 +1061,13 @@ export class FileManagerPanel {
                 break;
             }
             case 'dialogAction':
-                await this.dialogAction(m.id, m.field, m.action, typeof m.value === 'string' ? m.value : undefined);
+                await this.dialogAction(
+                    m.id,
+                    m.field,
+                    m.action,
+                    typeof m.value === 'string' ? m.value : undefined,
+                    m.values && typeof m.values === 'object' ? m.values : undefined,
+                );
                 break;
             case 'openShortcut':
                 if (!this.modal) {
@@ -765,19 +1092,39 @@ export class FileManagerPanel {
                     await this.settings({ tab: 'shortcuts', slot: m.slot });
                 }
                 break;
+            case 'cancelTask':
+                this.tasks.cancel(Number(m.id));
+                break;
         }
     }
 
+    /**
+     * Shows folder `uri` in the pane. If another navigation of the pane starts before the folder
+     * was read (the user moves on while a background operation refreshes), this one is dropped
+     * and counts as done.
+     */
     private async navigate(pane: number, uri: vscode.Uri, opts: NavOptions = {}, silent = false): Promise<boolean> {
+        const seq = ++this.navSeq[pane];
+        this.navTarget[pane] = uri;
+        const current = () => seq === this.navSeq[pane];
         let entries: Entry[];
         try {
             entries = await readEntries(uri);
         } catch (e) {
-            if (!silent) {
+            if (!current()) {
+                return true;
+            }
+            this.navTarget[pane] = undefined;
+            // e.g. the password prompt of a server was cancelled
+            if (!silent && !(e instanceof Cancelled)) {
                 showError(new Error(`Cannot read ${u.displayPath(uri)}: ${e instanceof Error ? e.message : e}`));
             }
             return false;
         }
+        if (!current()) {
+            return true;
+        }
+        this.navTarget[pane] = undefined;
         for (const e of entries) {
             e.icon = this.icons.resolve(e.name, e.dir);
         }
@@ -792,6 +1139,10 @@ export class FileManagerPanel {
             focus: opts.focus,
             clearSelection: opts.clearSelection,
         });
+        if (this.tasks.size) {
+            // Blocked items and stubs of the new folder
+            this.postTasks();
+        }
         this.savePaths();
         return true;
     }
@@ -801,7 +1152,8 @@ export class FileManagerPanel {
      * in the other pane), the pane falls back to the nearest existing parent folder.
      */
     private async refresh(pane: number, opts: NavOptions = {}): Promise<boolean> {
-        const uri = this.paths[pane];
+        // A folder being opened right now is the one to show
+        const uri = this.navTarget[pane] ?? this.paths[pane];
         if (await this.navigate(pane, uri, opts, true)) {
             return true;
         }
@@ -840,7 +1192,7 @@ export class FileManagerPanel {
             return this.goUp(pane);
         }
         const entry = this.listings[pane].get(name);
-        if (!entry) {
+        if (!entry || this.isBlocked(pane, name)) {
             return;
         }
         const uri = vscode.Uri.joinPath(this.paths[pane], name);
@@ -848,9 +1200,12 @@ export class FileManagerPanel {
             await this.navigate(pane, uri, { clearSelection: true });
         } else if (uri.scheme === 'file') {
             await vscode.env.openExternal(uri);
-        } else if (isArchiveUri(uri)) {
-            // Extract to a temporary folder, so the system's application can open it
-            const data = await readAny(uri, this.services.archives);
+        } else if (isArchiveUri(uri) || isRemote(uri)) {
+            if (!(await this.confirmLargeOpen(uri, entry.size))) {
+                return;
+            }
+            // Extract / download to a temporary folder, so the system's application can open it
+            const data = await this.readForOpen(uri, entry.size);
             const dir = path.join(os.tmpdir(), 'twin-pane-open', crypto.randomBytes(6).toString('hex'));
             await fsp.mkdir(dir, { recursive: true });
             const file = path.join(dir, name);
@@ -862,6 +1217,24 @@ export class FileManagerPanel {
     }
 
     /**
+     * Extracts a file from an archive or downloads it from a server to be opened (Enter, F4),
+     * as a task: the file is blocked meanwhile, and the download can be cancelled.
+     */
+    private readForOpen(uri: vscode.Uri, size: number | undefined): Promise<Buffer> {
+        const remote = isRemote(uri);
+        const name = u.basename(uri);
+        return this.runTask({ title: `${remote ? 'Download' : 'Extract'} ${name}`, locks: [uri] }, async task => {
+            task.total(remote ? size : undefined, 'bytes');
+            const data = await readAny(uri, this.services.archives, {
+                onBytes: n => task.advance(n),
+                check: () => task.check(),
+            });
+            task.check();
+            return data;
+        });
+    }
+
+    /**
      * Shift+Enter on a folder: open it in the system's file manager (File Explorer).
      * On ".." it opens the current folder, as in Far Manager.
      */
@@ -869,7 +1242,7 @@ export class FileManagerPanel {
         let uri: vscode.Uri | undefined;
         if (name === '..') {
             uri = this.paths[pane];
-        } else if (this.listings[pane].get(name)?.dir) {
+        } else if (this.listings[pane].get(name)?.dir && !this.isBlocked(pane, name)) {
             uri = vscode.Uri.joinPath(this.paths[pane], name);
         }
         // Folders inside archives or on remote sources have no place in the local file manager
@@ -880,13 +1253,16 @@ export class FileManagerPanel {
 
     // ----------------------------------------------------------- selection
 
+    /** The item under the cursor; not ".." and not an item blocked by a task. */
     private cursorName(pane: number): string | undefined {
         const name = this.ui.panes[pane]?.cursor;
-        return name && name !== '..' && this.listings[pane].has(name) ? name : undefined;
+        return name && name !== '..' && this.listings[pane].has(name) && !this.isBlocked(pane, name) ? name : undefined;
     }
 
     private selectedNames(pane: number): string[] {
-        return (this.ui.panes[pane]?.selected ?? []).filter(n => n !== '..' && this.listings[pane].has(n));
+        return (this.ui.panes[pane]?.selected ?? []).filter(
+            n => n !== '..' && this.listings[pane].has(n) && !this.isBlocked(pane, n),
+        );
     }
 
     /** Selected items, or the item under the cursor if nothing is selected. */
@@ -915,7 +1291,10 @@ export class FileManagerPanel {
         const uri = vscode.Uri.joinPath(this.paths[pane], name);
         if (isArchiveUri(uri)) {
             // Asks for the password here; the editor would only show an error
-            await readAny(uri, this.services.archives);
+            await this.readForOpen(uri, undefined);
+        }
+        if (!(await this.confirmLargeOpen(uri, this.listings[pane].get(name)?.size))) {
+            return;
         }
         await vscode.commands.executeCommand('vscode.open', uri, { preview: false });
     }
@@ -943,7 +1322,7 @@ export class FileManagerPanel {
         try {
             if (!existing) {
                 const archives = this.services.archives;
-                await archives.batch(async () => {
+                await this.archiveBatch(isArchiveUri(target), undefined, async () => {
                     const parent = u.parentOf(target);
                     if (parent) {
                         await createDirectoryAny(parent, archives);
@@ -1042,22 +1421,40 @@ export class FileManagerPanel {
         }
 
         const sources = names.map(n => vscode.Uri.joinPath(this.paths[src], n));
+        const srcArchive = parseArchiveUri(this.paths[src])?.file;
+        const destArchive = parseArchiveUri(target)?.file;
+        const was = [this.paths[0], this.paths[1]];
         try {
-            await vscode.window.withProgress(
-                { location: vscode.ProgressLocation.Notification, title: `${verb === 'Copy' ? 'Copying' : 'Moving'}`, cancellable: true },
-                (progress, token) =>
-                    archives.batch(
+            await this.runTask(
+                {
+                    title: this.taskTitle(verb, names),
+                    // Archives that are rewritten are blocked as files
+                    locks: [...sources, ...[srcArchive, destArchive].filter((f): f is vscode.Uri => !!f)],
+                    stubs: this.stubsFor(src, names, target, intoDir),
+                },
+                task =>
+                    this.archiveBatch(
+                        !!(srcArchive || destArchive),
+                        task,
                         async () => {
                             if (intoDir && !exists) {
                                 await createDirectoryAny(target, archives);
                             }
-                            return transfer(kind, sources, target, intoDir, { strategy, ask: this.askConflict, archives }, progress, token);
+                            return transfer(
+                                kind,
+                                sources,
+                                target,
+                                intoDir,
+                                { strategy, ask: this.askConflict, archives },
+                                task,
+                                task.token,
+                            );
                         },
-                        { targets, progress },
+                        { targets, progress: task },
                     ),
             );
         } finally {
-            await this.refreshAfterTransfer(src, names, target, intoDir);
+            await this.refreshAfterTransfer(src, names, target, intoDir, was);
         }
     }
 
@@ -1071,19 +1468,33 @@ export class FileManagerPanel {
         src: number,
         count: number,
     ): Promise<{ target: vscode.Uri; intoDir: boolean; exists: boolean }> {
-        const target = u.parseUserPath(input, this.paths[src]);
+        // Absolute paths ("/x", the default of the field) belong to the other pane's file system:
+        // "/tmp/x" typed while the source is on a server means the local folder if the other pane
+        // is local. Relative paths are relative to the source folder.
+        const base = /^[\\/]/.test(input.trim()) ? this.paths[1 - src] : this.paths[src];
+        const target = u.parseUserPath(input, base);
         const stat = await tryStat(target);
         const intoDir = stat ? isDirStat(stat) : count > 1 || /[\\/]$/.test(input);
         return { target, intoDir, exists: !!stat };
     }
 
-    /** Refreshes both panes and puts the cursor of the destination pane on the new item. */
-    private async refreshAfterTransfer(src: number, names: string[], target: vscode.Uri, intoDir: boolean): Promise<void> {
+    /**
+     * Refreshes both panes and puts the cursor of the destination pane on the new item. `was`:
+     * the folders of the panes when the operation started; a pane that has moved on since then
+     * keeps its cursor and selection.
+     */
+    private async refreshAfterTransfer(
+        src: number,
+        names: string[],
+        target: vscode.Uri,
+        intoDir: boolean,
+        was: vscode.Uri[] = [this.paths[0], this.paths[1]],
+    ): Promise<void> {
         const dst = 1 - src;
         const destDir = intoDir ? target : u.parentOf(target);
         const destName = intoDir ? names[0] : u.basename(target);
-        await this.refresh(src, { clearSelection: true });
-        await this.refresh(dst, { focus: destDir && u.isSame(destDir, this.paths[dst]) ? destName : undefined });
+        await this.refreshAfter(src, was[src], { clearSelection: true });
+        await this.refreshAfter(dst, was[dst], { focus: destDir && u.isSame(destDir, was[dst]) ? destName : undefined });
     }
 
     /** Alt+F6 */
@@ -1178,17 +1589,34 @@ export class FileManagerPanel {
         const src = vscode.Uri.joinPath(this.paths[pane], name);
         const dest = u.parseUserPath(newName, this.paths[pane]);
         const archives = this.services.archives;
+        const archiveFiles = [src, dest].map(x => parseArchiveUri(x)?.file).filter((f): f is vscode.Uri => !!f);
+        const was = this.paths[pane];
         try {
-            await vscode.window.withProgress(
-                { location: vscode.ProgressLocation.Notification, title: 'Renaming', cancellable: true },
-                (progress, token) =>
-                    archives.batch(
-                        () => transfer('move', [src], dest, false, { strategy: 'ask', ask: this.askConflict, archives }, progress, token),
-                        { progress },
+            await this.runTask(
+                {
+                    title: `Rename ${name}`,
+                    locks: [src, ...archiveFiles],
+                    stubs: this.stubsFor(pane, [name], dest, false),
+                },
+                task =>
+                    this.archiveBatch(
+                        archiveFiles.length > 0,
+                        task,
+                        () =>
+                            transfer(
+                                'move',
+                                [src],
+                                dest,
+                                false,
+                                { strategy: 'ask', ask: this.askConflict, archives },
+                                task,
+                                task.token,
+                            ),
+                        { progress: task },
                     ),
             );
         } finally {
-            await this.refresh(pane, { focus: u.basename(dest) });
+            await this.refreshAfter(pane, was, { focus: u.basename(dest) });
             await this.refresh(1 - pane);
         }
     }
@@ -1211,7 +1639,7 @@ export class FileManagerPanel {
         const target = u.parseUserPath(name, this.paths[pane]);
         const archives = this.services.archives;
         try {
-            await archives.batch(() => createDirectoryAny(target, archives));
+            await this.archiveBatch(isArchiveUri(target), undefined, () => createDirectoryAny(target, archives));
         } finally {
             await this.refresh(pane, { focus: name.split(/[\\/]/)[0] });
             await this.refresh(1 - pane);
@@ -1255,14 +1683,17 @@ export class FileManagerPanel {
         }
         const uris = names.map(n => vscode.Uri.joinPath(this.paths[pane], n));
         const archives = this.services.archives;
+        const archive = parseArchiveUri(this.paths[pane])?.file;
+        const was = this.paths[pane];
         try {
-            await vscode.window.withProgress(
-                { location: vscode.ProgressLocation.Notification, title: 'Deleting', cancellable: true },
-                (progress, token) => archives.batch(() => deleteItems(uris, useTrash, progress, token, archives), { progress }),
+            await this.runTask({ title: this.taskTitle('Delete', names), locks: archive ? [...uris, archive] : uris }, task =>
+                this.archiveBatch(!!archive, task, () => deleteItems(uris, useTrash, task, task.token, archives), {
+                    progress: task,
+                }),
             );
         } finally {
             // The webview keeps the cursor near its old position when the item is gone
-            await this.refresh(pane, { clearSelection: true });
+            await this.refreshAfter(pane, was, { clearSelection: true });
             await this.refresh(1 - pane);
         }
     }
@@ -1355,7 +1786,7 @@ export class FileManagerPanel {
     async enterArchive(): Promise<void> {
         const pane = this.active;
         const name = this.ui.panes[pane]?.cursor;
-        if (!name) {
+        if (!name || (name !== '..' && this.isBlocked(pane, name))) {
             return;
         }
         const entry = this.listings[pane].get(name);
@@ -1483,20 +1914,35 @@ export class FileManagerPanel {
         }
 
         const sources = names.map(n => vscode.Uri.joinPath(here, n));
+        const was = [this.paths[0], this.paths[1]];
         try {
-            await vscode.window.withProgress(
-                { location: vscode.ProgressLocation.Notification, title: 'Creating archive', cancellable: true },
-                (progress, token) =>
-                    archives.batch(
+            await this.runTask(
+                {
+                    title: `${existing ? 'Add to' : 'Create'} ${u.basename(file)}`,
+                    locks: inArchive ? [...sources, inArchive.file] : sources,
+                    stubs: [{ uri: file, dir: false }],
+                },
+                task =>
+                    this.archiveBatch(
+                        true,
+                        task,
                         () =>
-                            transfer('copy', sources, archiveUri(file), true, { strategy, ask: this.askConflict, archives }, progress, token),
-                        { targets: [{ file, settings }], progress },
+                            transfer(
+                                'copy',
+                                sources,
+                                archiveUri(file),
+                                true,
+                                { strategy, ask: this.askConflict, archives },
+                                task,
+                                task.token,
+                            ),
+                        { targets: [{ file, settings }], progress: task },
                     ),
             );
         } finally {
             const dir = u.parentOf(file);
             for (const i of [pane, 1 - pane]) {
-                await this.refresh(i, { focus: dir && u.isSame(dir, this.paths[i]) ? u.basename(file) : undefined });
+                await this.refreshAfter(i, was[i], { focus: dir && u.isSame(dir, was[i]) ? u.basename(file) : undefined });
             }
         }
     }
@@ -1506,12 +1952,14 @@ export class FileManagerPanel {
      * state of external programs. View options and folder shortcuts are saved with OK;
      * program changes apply at once. `open` selects the tab (and slot) shown first.
      */
-    async settings(open: { tab?: 'view' | 'integrations' | 'shortcuts'; slot?: number } = {}): Promise<void> {
+    async settings(open: { tab?: 'view' | 'shortcuts' | 'integrations' | 'servers'; slot?: number } = {}): Promise<void> {
         await this.ready;
         const tools = this.services.tools;
         const statuses = await tools.checkAll(true);
         const view = readViewSettings();
         const shortcuts = this.shortcuts;
+        /** Results of "Test" while the dialog is open, by connection id. */
+        const tests = new Map<string, { state: 'ok' | 'error' | 'busy'; text: string }>();
         const r = await this.dialog(
             {
                 title: 'Twin Pane settings',
@@ -1593,12 +2041,33 @@ export class FileManagerPanel {
                                     ...statuses.map(s => this.toolField(s)),
                                 ],
                             },
+                            {
+                                id: 'servers',
+                                label: 'Servers',
+                                fields: [
+                                    {
+                                        kind: 'message',
+                                        muted: true,
+                                        text: 'Connections to remote servers, selectable from the "Locations" menu.',
+                                    },
+                                    this.serverListField(tests),
+                                    {
+                                        kind: 'text',
+                                        id: 'largeFiles',
+                                        label: 'Confirm opening files larger than (e.g. 1MB, 500KB; 0: never ask)',
+                                        value: sizeSettingText(largeFileLimit()),
+                                        required: true,
+                                        mono: true,
+                                        pattern: SIZE_PATTERN,
+                                    },
+                                ],
+                            },
                         ],
                     },
                 ],
                 buttons: [{ id: 'ok', label: 'OK', primary: true }, CANCEL],
             },
-            async (field, action, update, value) => {
+            async (field, action, update, _setValue, value) => {
                 if (field === 'shortcuts') {
                     if (action === 'browse') {
                         const picked = await this.pickFolder(value);
@@ -1606,6 +2075,10 @@ export class FileManagerPanel {
                             update({ kind: 'shortcuts', id: field, path: shortcutPath(picked) });
                         }
                     }
+                    return;
+                }
+                if (field === 'servers') {
+                    await this.serverAction(action, tests, update);
                     return;
                 }
                 const id = field as ToolId;
@@ -1662,6 +2135,414 @@ export class FileManagerPanel {
         }
         // The configuration change event sends the new settings to the webview
         await writeViewSettings(changed);
+
+        const limit = parseSize(String(r.values.largeFiles ?? ''));
+        if (limit !== undefined && limit !== largeFileLimit()) {
+            const config = vscode.workspace.getConfiguration('twinPane.remote');
+            const target =
+                config.inspect('confirmFilesLargerThan')?.workspaceValue !== undefined
+                    ? vscode.ConfigurationTarget.Workspace
+                    : vscode.ConfigurationTarget.Global;
+            await config.update('confirmFilesLargerThan', limit, target);
+        }
+    }
+
+    // ---------------------------------------------------------------- servers
+
+    /** The connections in the settings, with the results of "Test". */
+    private serverListField(tests: Map<string, { state: 'ok' | 'error' | 'busy'; text: string }>): ListField {
+        return {
+            kind: 'list',
+            id: 'servers',
+            empty: 'No connections yet.',
+            items: this.services.remote.store.list().map(c => {
+                const port = c.port !== CONNECTION_TYPES[c.type].defaultPort ? `:${c.port}` : '';
+                const test = tests.get(c.id);
+                return {
+                    id: c.id,
+                    label: c.name,
+                    description: `${CONNECTION_TYPES[c.type].label}  ${c.user}@${c.host}${port}`,
+                    status: test?.text,
+                    state: test?.state,
+                };
+            }),
+            itemActions: [
+                { id: 'edit', label: 'Edit...' },
+                { id: 'test', label: 'Test', title: 'Connect to the server and disconnect again' },
+                { id: 'delete', label: 'Delete...' },
+            ],
+            actions: [
+                {
+                    id: 'add',
+                    label: 'Add',
+                    title: 'Add a connection',
+                    menu: (Object.keys(CONNECTION_TYPES) as ConnectionType[]).map(t => ({ id: t, label: CONNECTION_TYPES[t].label })),
+                },
+            ],
+        };
+    }
+
+    private async serverAction(
+        action: string,
+        tests: Map<string, { state: 'ok' | 'error' | 'busy'; text: string }>,
+        update: (field: ListField) => void,
+    ): Promise<void> {
+        const store = this.services.remote.store;
+        const [verb, id] = action.split(':');
+        const conn = id ? store.get(id) : undefined;
+        if (verb === 'add') {
+            // "add:type", chosen in the dropdown of "Add"
+            await this.editConnection(id && id in CONNECTION_TYPES ? (id as ConnectionType) : 'ssh', undefined);
+        } else if (!conn) {
+            return;
+        } else if (verb === 'edit') {
+            if (await this.editConnection(conn.type, conn)) {
+                tests.delete(conn.id);
+            }
+        } else if (verb === 'delete') {
+            const r = await this.dialog({
+                title: 'Delete connection',
+                fields: [
+                    { kind: 'message', text: `Delete the connection "${conn.name}"?` },
+                    { kind: 'message', text: `${conn.user}@${conn.host}`, muted: true, mono: true },
+                ],
+                buttons: [{ id: 'ok', label: 'Delete', primary: true, danger: true }, CANCEL],
+            });
+            if (!r) {
+                return;
+            }
+            await store.remove(conn.id);
+            tests.delete(conn.id);
+            // Panes on that server go home
+            for (const pane of [0, 1]) {
+                if (remoteId(this.paths[pane]) === conn.id) {
+                    await this.navigate(pane, vscode.Uri.file(os.homedir()), { clearSelection: true });
+                }
+            }
+        } else if (verb === 'test') {
+            tests.set(conn.id, { state: 'busy', text: 'Connecting...' });
+            update(this.serverListField(tests));
+            try {
+                const home = await this.services.remote.test(conn.id);
+                tests.set(conn.id, { state: 'ok', text: `Connected. Home folder: ${home}` });
+            } catch (e) {
+                if (e instanceof Cancelled) {
+                    tests.delete(conn.id);
+                } else {
+                    tests.set(conn.id, { state: 'error', text: errorMessage(e) });
+                }
+            }
+        }
+        update(this.serverListField(tests));
+        this.relabelPanes();
+    }
+
+    /** Shows the paths again after a connection was renamed (without reading the folders). */
+    private relabelPanes(): void {
+        for (const pane of [0, 1]) {
+            const uri = this.paths[pane];
+            if (remoteId(uri)) {
+                this.post({
+                    type: 'listing',
+                    pane,
+                    path: u.displayDir(uri),
+                    isRoot: !this.parentTarget(uri),
+                    entries: [...this.listings[pane].values()],
+                });
+            }
+        }
+    }
+
+    /**
+     * Dialog to add (`existing` undefined) or change a connection of `type`; it is saved on
+     * OK. Each type has its own dialog, as their settings differ. Returns whether it was saved.
+     */
+    private async editConnection(type: ConnectionType, existing: Connection | undefined): Promise<boolean> {
+        switch (type) {
+            case 'ssh':
+                return this.editSshConnection(existing);
+        }
+    }
+
+    private async editSshConnection(existing: Connection | undefined): Promise<boolean> {
+        const store = this.services.remote.store;
+        const savedSecret = existing?.savePassword ? await store.hasSecret(existing.id) : false;
+        const keepHint = 'Saved - leave empty to keep it';
+        /** The host key trusted while testing, saved with the connection if host and port stay. */
+        let tested: HostKeyOf | undefined;
+        let values: Record<string, string | boolean> = {
+            name: existing?.name ?? '',
+            host: existing?.host ?? '',
+            port: String(existing?.port ?? CONNECTION_TYPES.ssh.defaultPort),
+            user: existing?.user ?? '',
+            auth: existing?.auth ?? 'password',
+            keyFile: existing?.keyFile ?? '',
+            savePassword: existing ? existing.auth === 'password' && existing.savePassword : true,
+            savePassphrase: existing ? existing.auth === 'key' && existing.savePassword : false,
+            password: '',
+            passphrase: '',
+        };
+        const isPassword: Condition[] = [{ id: 'auth', in: ['password'] }];
+        const isKey: Condition[] = [{ id: 'auth', in: ['key'] }];
+        let error: string | undefined;
+        for (;;) {
+            const str = (k: string) => String(values[k] ?? '');
+            const r = await this.dialog(
+                {
+                    title: existing ? `Edit connection "${existing.name}"` : `Add ${CONNECTION_TYPES.ssh.label} connection`,
+                    fields: [
+                        ...(error ? [{ kind: 'message' as const, text: error, error: true }] : []),
+                        { kind: 'text', id: 'name', label: 'Name (shown in Alt+F1)', value: str('name'), required: true },
+                        {
+                            kind: 'group',
+                            label: 'Server',
+                            fields: [
+                                {
+                                    kind: 'row',
+                                    widths: [3, 1],
+                                    fields: [
+                                        {
+                                            kind: 'text',
+                                            id: 'host',
+                                            label: 'Host name or IP address',
+                                            value: str('host'),
+                                            required: true,
+                                            mono: true,
+                                            placeholder: 'server.example.com',
+                                        },
+                                        {
+                                            kind: 'text',
+                                            id: 'port',
+                                            label: 'Port',
+                                            value: str('port'),
+                                            required: true,
+                                            mono: true,
+                                            pattern: '^\\s*\\d{1,5}\\s*$',
+                                        },
+                                    ],
+                                },
+                            ],
+                        },
+                        {
+                            kind: 'group',
+                            label: 'Authentication',
+                            fields: [
+                                {
+                                    kind: 'row',
+                                    widths: [2, 1],
+                                    fields: [
+                                        { kind: 'text', id: 'user', label: 'Username', value: str('user'), required: true, mono: true },
+                                        {
+                                            kind: 'select',
+                                            id: 'auth',
+                                            label: 'Sign in with',
+                                            value: str('auth'),
+                                            options: [
+                                                { value: 'password', label: 'Password' },
+                                                { value: 'key', label: 'Private key' },
+                                            ],
+                                        },
+                                    ],
+                                },
+                                {
+                                    kind: 'password',
+                                    id: 'password',
+                                    label: 'Password',
+                                    value: str('password'),
+                                    placeholder: savedSecret && existing?.auth === 'password' ? keepHint : undefined,
+                                    show: isPassword,
+                                },
+                                {
+                                    kind: 'checkbox',
+                                    id: 'savePassword',
+                                    label: 'Save password',
+                                    value: values.savePassword === true,
+                                    title: 'Otherwise it is asked for once per session',
+                                    show: isPassword,
+                                },
+                                {
+                                    kind: 'text',
+                                    id: 'keyFile',
+                                    label: 'Private key file (OpenSSH, PEM or PuTTY format)',
+                                    value: str('keyFile'),
+                                    required: true,
+                                    mono: true,
+                                    placeholder: '~/.ssh/id_ed25519',
+                                    button: { id: 'browse', label: 'Browse...', title: 'Select the private key file' },
+                                    show: isKey,
+                                },
+                                {
+                                    kind: 'password',
+                                    id: 'passphrase',
+                                    label: 'Passphrase',
+                                    value: str('passphrase'),
+                                    placeholder: savedSecret && existing?.auth === 'key' ? keepHint : undefined,
+                                    show: isKey,
+                                },
+                                {
+                                    kind: 'checkbox',
+                                    id: 'savePassphrase',
+                                    label: 'Save passphrase',
+                                    value: values.savePassphrase === true,
+                                    title: 'Otherwise it is asked for once per session, if the key has one',
+                                    show: isKey,
+                                },
+                            ],
+                        },
+                    ],
+                    footer: { id: 'test', label: 'Test', title: 'Connect to the server with these settings and disconnect again' },
+                    buttons: [{ id: 'ok', label: existing ? 'Save' : 'Add', primary: true }, CANCEL],
+                },
+                async (field, action, update, setValue, _value, current) => {
+                    if (field === 'test') {
+                        const show = (state: FooterUpdate['state'], text: string) => update({ kind: 'footer', id: 'test', state, text });
+                        show('busy', 'Connecting...');
+                        try {
+                            const { conn, secret } = await this.connectionForTest(current ?? {}, existing, savedSecret, tested);
+                            const home = await this.services.remote.testDraft(conn, secret, hostKey => {
+                                tested = { host: conn.host, port: conn.port, hostKey };
+                            });
+                            show('ok', `Connected. Home folder: ${home}`);
+                        } catch (e) {
+                            // A cancelled password prompt or host key question: no result
+                            show(e instanceof Cancelled ? 'ok' : 'error', e instanceof Cancelled ? '' : errorMessage(e));
+                        }
+                        return;
+                    }
+                    if (field !== 'keyFile' || action !== 'browse') {
+                        return;
+                    }
+                    const picked = await vscode.window.showOpenDialog({
+                        title: 'Select the private key file',
+                        openLabel: 'Select',
+                        canSelectMany: false,
+                        defaultUri: vscode.Uri.file(path.join(os.homedir(), '.ssh')),
+                    });
+                    if (picked?.[0]) {
+                        setValue('keyFile', picked[0].fsPath);
+                    }
+                },
+            );
+            if (!r) {
+                return false;
+            }
+            values = r.values;
+            try {
+                const { conn, secret } = await this.connectionFromValues(values, existing, savedSecret);
+                if (tested && sameHost(tested, conn)) {
+                    conn.hostKey = tested.hostKey;
+                }
+                await store.save(conn, secret);
+                return true;
+            } catch (e) {
+                error = errorMessage(e);
+            }
+        }
+    }
+
+    /**
+     * The server part of the connection dialog, checked. `passphrase`: checked against the
+     * private key, if one is used.
+     */
+    private async serverFromValues(
+        values: Record<string, string | boolean>,
+        passphrase: string | undefined,
+    ): Promise<Pick<Connection, 'host' | 'port' | 'user' | 'auth' | 'keyFile'>> {
+        const str = (k: string) => String(values[k] ?? '').trim();
+        const host = str('host');
+        if (!host || /\s/.test(host)) {
+            throw new Error('Enter the host name or IP address of the server, without spaces.');
+        }
+        const port = Number(str('port'));
+        if (!Number.isInteger(port) || port < 1 || port > 65535) {
+            throw new Error('The port must be a number from 1 to 65535.');
+        }
+        const user = str('user');
+        if (!user) {
+            throw new Error('Enter the username.');
+        }
+        const auth: AuthMethod = values.auth === 'key' ? 'key' : 'password';
+        let keyFile: string | undefined;
+        if (auth === 'key') {
+            keyFile = str('keyFile');
+            if (!keyFile) {
+                throw new Error('Select the private key file.');
+            }
+            if ((await checkKeyFile(keyFile, passphrase)) === 'wrong') {
+                throw new Error('The passphrase does not open the private key.');
+            }
+        }
+        return { host, port, user, auth, keyFile };
+    }
+
+    /** Checks the values of the connection dialog; `secret`: see ConnectionStore.save. */
+    private async connectionFromValues(
+        values: Record<string, string | boolean>,
+        existing: Connection | undefined,
+        savedSecret: boolean,
+    ): Promise<{ conn: Connection; secret: string | null | undefined }> {
+        const store = this.services.remote.store;
+        const name = String(values.name ?? '').trim();
+        const problem = store.nameProblem(name, existing?.id);
+        if (problem) {
+            throw new Error(problem);
+        }
+        const auth: AuthMethod = values.auth === 'key' ? 'key' : 'password';
+        const savePassword = auth === 'password' ? values.savePassword === true : values.savePassphrase === true;
+        const typed = typedSecret(values, auth);
+        const server = await this.serverFromValues(values, savePassword && typed ? typed : undefined);
+
+        let secret: string | null | undefined;
+        if (!savePassword) {
+            secret = null;
+        } else if (typed) {
+            secret = typed;
+        } else if (savedSecret && existing?.auth === auth) {
+            secret = undefined; // keep the saved one
+        } else if (auth === 'password') {
+            throw new Error('Enter the password to save it, or clear "Save password" to be asked when connecting.');
+        } else {
+            secret = null; // a key without passphrase
+        }
+
+        const conn: Connection = {
+            id: existing?.id ?? ConnectionStore.newId(),
+            name,
+            type: 'ssh',
+            ...server,
+            savePassword: savePassword && secret !== null,
+            // A different server has a different key
+            hostKey: existing && sameHost(existing, server) ? existing.hostKey : undefined,
+        };
+        return { conn, secret };
+    }
+
+    /**
+     * The connection tried by "Test" in the connection dialog, and the password or passphrase
+     * to try first: the typed one (saved or not), else the saved one. The name is not checked.
+     */
+    private async connectionForTest(
+        values: Record<string, string | boolean>,
+        existing: Connection | undefined,
+        savedSecret: boolean,
+        tested: HostKeyOf | undefined,
+    ): Promise<{ conn: Connection; secret: string | undefined }> {
+        const auth: AuthMethod = values.auth === 'key' ? 'key' : 'password';
+        let secret: string | undefined = typedSecret(values, auth) || undefined;
+        const server = await this.serverFromValues(values, secret);
+        if (secret === undefined && existing && savedSecret && existing.auth === auth) {
+            secret = await this.services.remote.store.getSecret(existing.id);
+        }
+        const known = [tested, existing].find(k => k && sameHost(k, server));
+        const conn: Connection = {
+            id: existing?.id ?? 'test',
+            name: String(values.name ?? '').trim() || server.host,
+            type: 'ssh',
+            ...server,
+            savePassword: false,
+            hostKey: known?.hostKey,
+        };
+        return { conn, secret };
     }
 
     /** "Browse..." of the folder shortcuts: a folder, starting at `current` if it is a local one. */
@@ -2023,4 +2904,14 @@ export class FileManagerPanel {
 </body>
 </html>`;
     }
+}
+
+/** A size setting as typed in the settings dialog: "1MB", "512KB" or bytes. */
+function sizeSettingText(bytes: number): string {
+    for (const [unit, size] of [['GB', 1024 ** 3], ['MB', 1024 ** 2], ['KB', 1024]] as const) {
+        if (bytes >= size && bytes % size === 0) {
+            return `${bytes / size}${unit}`;
+        }
+    }
+    return String(bytes);
 }

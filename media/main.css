@@ -192,6 +192,82 @@ body {
     font-style: italic;
 }
 
+/* ------------------------------------------------------- items of a running task */
+
+.row.blocked .text,
+.pane.active .row.cursor.blocked .text {
+    color: var(--vscode-disabledForeground, var(--muted));
+    opacity: 0.75;
+}
+
+/* Circular preloader in place of the icon */
+.icon.spinner {
+    box-sizing: border-box;
+    width: 12px;
+    height: 12px;
+    flex-basis: 12px;
+    margin: 0 2px;
+    border: 2px solid var(--vscode-progressBar-background, var(--vscode-focusBorder));
+    border-top-color: transparent;
+    border-radius: 50%;
+    animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+/* Progress bar in the Size column and in the task list; the percentage is over it */
+.progress {
+    position: relative;
+    display: block;
+    height: calc(var(--row-h) - 6px);
+    margin-top: 3px;
+    overflow: hidden;
+    border-radius: 2px;
+    background: var(--vscode-input-background, rgba(128, 128, 128, 0.2));
+    outline: 1px solid var(--vscode-input-border, transparent);
+    outline-offset: -1px;
+}
+
+.row .progress {
+    font-weight: normal;
+}
+
+.progress .fill {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    background: var(--vscode-progressBar-background, var(--vscode-focusBorder));
+    opacity: 0.55;
+}
+
+.progress.indeterminate .fill {
+    width: 35%;
+    animation: indeterminate 1.5s ease-in-out infinite;
+}
+
+@keyframes indeterminate {
+    from {
+        left: -35%;
+    }
+    to {
+        left: 100%;
+    }
+}
+
+.progress .pct {
+    position: relative;
+    display: block;
+    text-align: center;
+    font-size: 0.85em;
+    line-height: calc(var(--row-h) - 6px);
+    color: var(--vscode-foreground);
+}
+
 /* --------------------------------------------------------------- brief view */
 
 .pane.brief .list {
@@ -317,6 +393,20 @@ body {
     color: var(--vscode-textLink-foreground);
 }
 
+/* Number of running tasks next to "Tasks" (F10) */
+#keys button .count {
+    display: inline-block;
+    min-width: 1.6em;
+    margin-left: 0.6ch;
+    padding: 0 4px;
+    border-radius: 0.8em;
+    text-align: center;
+    font-size: 0.85em;
+    line-height: 1.4;
+    background: var(--vscode-badge-background, var(--vscode-focusBorder));
+    color: var(--vscode-badge-foreground, var(--vscode-foreground));
+}
+
 /* ------------------------------------------------------------ source popup */
 
 #popup {
@@ -388,6 +478,86 @@ body {
 #popup.centered .item .label {
     overflow: hidden;
     text-overflow: ellipsis;
+}
+
+/* Task list (F10) */
+#popup.tasks {
+    width: min(70ch, calc(100vw - 32px));
+    max-width: none;
+}
+
+#popup.tasks .empty {
+    padding: 6px 10px 8px;
+    color: var(--muted);
+}
+
+#popup .task {
+    margin: 0 4px;
+    padding: 4px 6px 5px;
+    border-radius: 3px;
+    cursor: default;
+}
+
+#popup .task.current {
+    background: var(--vscode-quickInputList-focusBackground, var(--cursor-bg));
+    color: var(--vscode-quickInputList-focusForeground, var(--cursor-fg));
+}
+
+#popup .task-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
+    column-gap: 1.5ch;
+}
+
+#popup .task-head .title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+#popup .task-head .speed {
+    color: var(--muted);
+    white-space: nowrap;
+}
+
+#popup .task.current .task-head .speed,
+#popup .task.current .detail {
+    color: inherit;
+    opacity: 0.85;
+}
+
+#popup .task .cancel {
+    font: inherit;
+    line-height: 1;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: none;
+    border-radius: 3px;
+    cursor: pointer;
+    color: inherit;
+    background: transparent;
+}
+
+#popup .task .cancel:hover {
+    background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.25));
+    color: var(--vscode-errorForeground, inherit);
+}
+
+#popup .task .bar {
+    margin-top: 2px;
+}
+
+#popup .task .detail {
+    margin-top: 2px;
+    font-size: 0.85em;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    direction: rtl; /* the end of long paths is the interesting part */
+    text-align: left;
 }
 
 /* ----------------------------------------------------------------- dialogs */
@@ -948,4 +1118,146 @@ body {
 .dialog .shortcuts .field.inline input {
     flex: 1 1 auto;
     min-width: 0;
+}
+
+/* Text field with a button next to it, e.g. a key file and "Browse..." */
+.dialog .with-button {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+}
+
+.dialog .with-button input {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+/* List with buttons per item, e.g. the server connections in the settings */
+.dialog .field.list-field {
+    gap: 6px;
+}
+
+.dialog .list-items {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--vscode-widget-border, var(--border));
+    border-radius: 4px;
+    max-height: 240px;
+    overflow-y: auto;
+}
+
+.dialog .list-item {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 8px 10px;
+}
+
+.dialog .list-item + .list-item {
+    border-top: 1px solid var(--vscode-widget-border, var(--border));
+}
+
+.dialog .list-empty {
+    padding: 10px;
+}
+
+.dialog .list-actions {
+    display: flex;
+    gap: 6px;
+}
+
+/* Fields hidden by their conditions ("show"); .field sets a display of its own */
+.dialog .field[hidden] {
+    display: none;
+}
+
+/* Fields side by side, labels above the inputs (e.g. host and port) */
+.dialog .field-row {
+    display: grid;
+    column-gap: 10px;
+    align-items: end;
+}
+
+.dialog .field-row > .field.inline {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+}
+
+.dialog .field-row > .field.inline .label {
+    min-width: 0;
+}
+
+.dialog .field-row select {
+    flex: none;
+}
+
+/* Button with a dropdown, e.g. "Add" with the connection types */
+.dialog .menu-button {
+    position: relative;
+    display: inline-flex;
+}
+
+.dialog .menu-button .menu {
+    position: absolute;
+    top: calc(100% + 2px);
+    left: 0;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 100%;
+    padding: 4px 0;
+    background: var(--vscode-menu-background, var(--vscode-editorWidget-background));
+    border: 1px solid var(--vscode-menu-border, var(--vscode-widget-border, var(--border)));
+    border-radius: 4px;
+    box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.36));
+}
+
+.dialog .menu-button .menu[hidden] {
+    display: none;
+}
+
+.dialog button.menu-item {
+    padding: 3px 14px;
+    text-align: left;
+    white-space: nowrap;
+    color: var(--vscode-menu-foreground, var(--vscode-foreground));
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    outline: none;
+}
+
+.dialog button.menu-item:hover,
+.dialog button.menu-item:focus {
+    color: var(--vscode-menu-selectionForeground, var(--cursor-fg));
+    background: var(--vscode-menu-selectionBackground, var(--cursor-bg));
+}
+
+/* Button in the bottom left corner (e.g. "Test") with its result line */
+.dialog .buttons .footer {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 1 1 auto;
+    min-width: 0;
+    margin-right: auto;
+}
+
+.dialog .footer-state {
+    min-width: 0;
+    margin-top: 0;
+}
+
+.dialog .footer-state > span:last-child {
+    overflow-wrap: anywhere;
+}
+
+.dialog .footer-state[hidden] {
+    display: none;
+}
+
+.dialog button.busy {
+    opacity: 0.5;
+    cursor: default;
 }

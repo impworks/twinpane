@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as u from './uriUtil';
-import { fileSize, listDir, readBytes } from './fsx';
+import { fileSize, isRemote, largeFileLimit, listDir, readBytes } from './fsx';
 import { showError } from './util';
 
 const MAX_RESULTS = 10000;
@@ -32,7 +32,11 @@ export function compileMask(text: string): (name: string) => boolean {
 }
 
 async function containsText(uri: vscode.Uri, needle: string, caseSensitive: boolean): Promise<boolean> {
-    if ((await fileSize(uri)) > MAX_TEXT_FILE_SIZE) {
+    const size = await fileSize(uri);
+    // On a server every file is downloaded to be searched: large ones are left out, as asking
+    // for each of them would make the search unusable
+    const limit = isRemote(uri) ? largeFileLimit() : 0;
+    if (size > MAX_TEXT_FILE_SIZE || (limit && size > limit)) {
         return false;
     }
     const buf = await readBytes(uri);

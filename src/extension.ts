@@ -8,6 +8,11 @@ import { TarFormat } from './archive/tar';
 import { SevenZipFormat, SevenZipReadOnlyFormat, SevenZipTarFormat } from './archive/sevenzip';
 import { RarFormat } from './archive/rar';
 import { ExternalTools } from './tools';
+import { ConnectionStore } from './remote/connections';
+import { RemoteManager } from './remote/manager';
+import { ServersSourceProvider } from './remote/source';
+import { REMOTE_SCHEME } from './remote/uri';
+import { registerFsExtension } from './fsx';
 import { showError } from './util';
 
 /** Public API returned from activate(), so other extensions can add sources and archive formats. */
@@ -21,11 +26,14 @@ export function activate(context: vscode.ExtensionContext): TwinPaneApi {
     const formats = new ArchiveRegistry();
     const archives = new ArchiveManager(formats);
     const tools = new ExternalTools();
-    const services: Services = { context, sources, archives, tools };
+    const connections = new ConnectionStore(context);
+    const remote = new RemoteManager(connections);
+    const services: Services = { context, sources, archives, tools, remote };
 
     context.subscriptions.push(
         sources.register(new DrivesSourceProvider()),
         sources.register(new PlacesSourceProvider()),
+        sources.register(new ServersSourceProvider(remote)),
         // The first one is the default in the "Create archive" dialog
         formats.register(new ZipFormat()),
         ...TarFormat.all().map(f => formats.register(f)),
@@ -38,6 +46,10 @@ export function activate(context: vscode.ExtensionContext): TwinPaneApi {
         tools,
         archives,
         ArchiveFileSystemProvider.register(archives),
+        connections,
+        remote,
+        RemoteManager.register(remote),
+        registerFsExtension(REMOTE_SCHEME, remote),
         vscode.commands.registerCommand('twinPane.open', () => FileManagerPanel.show(services)),
         // Also from the command palette: opens the file manager first if needed
         vscode.commands.registerCommand('twinPane.settings', async () => {
@@ -70,6 +82,7 @@ export function activate(context: vscode.ExtensionContext): TwinPaneApi {
         'twinPane.up': p => p.up(),
         'twinPane.refresh': p => p.refreshAll(),
         'twinPane.attributes': p => p.attributes(),
+        'twinPane.tasks': async p => p.showTasks(),
         'twinPane.viewBrief': async p => p.setView('brief'),
         'twinPane.viewDetailed': async p => p.setView('detailed'),
     };
@@ -79,6 +92,8 @@ export function activate(context: vscode.ExtensionContext): TwinPaneApi {
                 const panel = FileManagerPanel.current;
                 // Keys typed into a dialog still reach VS Code keybindings (Delete, F5...)
                 if (panel && !panel.modal) {
+                    // A user action: a server that failed to connect may be tried again
+                    remote.allowRetry();
                     await run(panel).catch(showError);
                 }
             }),

@@ -16,11 +16,14 @@ Features:
     * 7-zip and RAR supported if you have them installed
     * Password-protected archives
     * Multi-volume archives
+* Remote servers:
+    * SSH (SFTP) connections with password or private key
+    * Browse, copy, move, rename, delete and edit files on the server
 
 Planned in upcoming releases:
 
 * Browse network shares
-* Open files on remote servers (FTP, SSH)
+* FTP / FTPS servers
 
 ## Keys
 
@@ -56,9 +59,27 @@ Planned in upcoming releases:
 | Alt+F1, click on path | Choose source (drives, home, workspace folders) |
 | Alt+F7 | Find files (mask, text, case, location) |
 | Ctrl+R | Refresh |
-| F9 | Settings (view options, status of the 7z and rar executables, folder shortcuts) |
+| F9 | Settings (view options, folder shortcuts, status of the 7z and rar executables, server connections) |
+| F10 | Running operations: progress, speed; Delete or X cancels one (after a confirmation), Esc closes |
 
 Moving to another folder clears the selection.
+
+## Running operations
+
+Copy, move, rename, delete, creating archives and extracting / downloading a file to open it
+run in the background; the panes stay usable meanwhile. F10 lists them with a progress bar
+(percentage when the amount is known, otherwise an indeterminate bar) and the speed of data
+transfers, updated twice a second; the F10 button shows how many are running. An operation
+can only be cancelled there.
+
+Items an operation works on are blocked until it ends: greyed out with a spinning icon and its
+progress in the Size column; they cannot be selected, opened or changed. Items being created
+(the targets of a copy or move) appear in their folder as blocked placeholders right away, also
+when you come back to that folder later. Operations on archives run one after another.
+
+Large local files (4 MB and more) are copied as a stream, so progress and cancellation work in
+the middle of a file (the partial copy is removed); on Windows such files keep their read-only
+attribute, but not hidden / system.
 
 ## Folder shortcuts
 
@@ -113,6 +134,29 @@ greyed out in "Create archive" (the (i) next to the format list says why). Chang
 with the program's delete / rename / add commands on a temporary copy, which is checked and
 then replaces the archive, so a failed operation leaves the archive unchanged.
 
+## Remote servers
+
+Connections are created in the settings (F9, "Servers"): a name, the host and port, the user
+name, and either a password or a private key file (OpenSSH, PEM or PuTTY format) with its
+passphrase. They appear in the "Servers" group of Alt+F1; picking one opens the home folder
+on the server. Paths on a server are shown and typed as `name:/path` (in the copy dialog, for
+example); in a pane on a server, `/path` is absolute on that server.
+
+- Passwords and passphrases are only saved if chosen, in VS Code's secret storage, which uses
+  the keychain of the operating system (Windows Credential Manager, macOS Keychain, libsecret).
+  Otherwise they are asked for once per session.
+- The host key is checked like OpenSSH does: the first connection shows its fingerprint and
+  asks whether to trust it; a changed key is reported and refused unless confirmed.
+- Connections are stored on this computer only (not synchronized).
+- Copying and moving work between the server and local folders, archives and other servers,
+  and keep modification times, without asking about large files. Files that would be
+  downloaded implicitly - opened with Enter or F4 - are confirmed first if they are larger than
+  `twinPane.remote.confirmFilesLargerThan` (1 MB by default); "Find files" leaves them out when
+  searching for text on a server.
+- F4 opens a file from the server in an editor tab and saves it back. Enter downloads it to a
+  temporary folder and opens it with the system's default application.
+- Not available on servers yet: file attributes (Ctrl+A), links (Alt+F6), entering archives.
+
 ## Settings
 
 - `twinPane.detailedView.showExtensionColumn` - show extensions in a separate column.
@@ -120,6 +164,9 @@ then replaces the archive, so a failed operation leaves the archive unchanged.
 - `twinPane.integrations.sevenZipPath`, `twinPane.integrations.rarPath` - the `7z` / `rar`
   executable; empty means search `PATH`. Machine-specific, so not synchronized. Easiest to set with
   "Select..." in the settings dialog (F9), which also shows the found version.
+- `twinPane.remote.confirmFilesLargerThan` - files above this size (bytes) are confirmed before
+  they are downloaded from a server to be opened (copying and moving never ask); `0` never asks.
+  Also in the settings dialog (F9).
 
 View mode and sort order are remembered per pane. File icons come from the active VS Code
 file icon theme; built-in icons are used for themes without folder icons (Seti) or when no

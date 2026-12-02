@@ -6,3 +6,9 @@ out/test/**
 .vscode-test/**
 .vscode-test.mjs
 .github/**
+# ssh2 works without its optional native addons; keeps the .vsix platform independent
+node_modules/ssh2/lib/protocol/crypto/build/**
+node_modules/ssh2/lib/protocol/crypto/src/**
+node_modules/ssh2/lib/protocol/crypto/binding.gyp
+node_modules/cpu-features/**
+node_modules/nan/**

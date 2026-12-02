@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { parseArchiveUri } from './archive/uri';
+import { displayRemote, isRemoteUri, parseRemoteInput } from './remote/uri';
 
 const DRIVE_ROOT = /^\/[a-zA-Z]:\/?$/;
 const CASE_INSENSITIVE_FS = process.platform !== 'linux';
@@ -26,11 +27,14 @@ export function basename(uri: vscode.Uri): string {
     return path.posix.basename(uri.path.replace(/\/+$/, ''));
 }
 
-/** File system path, URI, or "C:\x\file.zip > /inner/path" for archive contents. */
+/** File system path, URI, "C:\x\file.zip > /inner/path" for archive contents, "server:/path" for remote files. */
 export function displayPath(uri: vscode.Uri): string {
     const archive = parseArchiveUri(uri);
     if (archive) {
         return `${displayPath(archive.file)} > ${archive.path}`;
+    }
+    if (isRemoteUri(uri)) {
+        return displayRemote(uri);
     }
     return uri.scheme === 'file' ? uri.fsPath : uri.toString(true);
 }
@@ -42,7 +46,8 @@ export function displayDir(uri: vscode.Uri): string {
 }
 
 /**
- * Interprets user input as an absolute path, a URI (scheme://...) or a path relative to `base`.
+ * Interprets user input as an absolute path, a URI (scheme://...), a remote path
+ * ("server:/path") or a path relative to `base`.
  * "\" separates folders like "/" on every platform (as in relative paths), also on Linux and
  * macOS, where it would otherwise be a valid character in names.
  */
@@ -50,6 +55,14 @@ export function parseUserPath(input: string, base: vscode.Uri): vscode.Uri {
     let s = input.trim();
     if (/^[a-zA-Z][\w+.-]+:\/\//.test(s)) {
         return vscode.Uri.parse(s);
+    }
+    // "server:/path", and on a remote server "/path" is absolute on that server
+    const remote = parseRemoteInput(s);
+    if (remote) {
+        return remote;
+    }
+    if (isRemoteUri(base) && /^[\\/]/.test(s)) {
+        return base.with({ path: path.posix.normalize(s.replace(/\\/g, '/')) });
     }
     if (process.platform !== 'win32') {
         s = s.replace(/\\/g, '/');
