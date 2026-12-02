@@ -4,10 +4,12 @@ import * as assert from 'assert';
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
+import * as net from 'net';
+import * as os from 'os';
 import * as path from 'path';
 import { utils } from 'ssh2';
 import { makeTempDir, readTree, writeTree } from '../helpers';
-import { dialogDefaults, field, PanelHarness, until } from '../panel/harness';
+import { dialogDefaults, field, messages, PanelHarness, until } from '../panel/harness';
 import { startServer, TestServer } from './sftpServer';
 import { Connection, ConnectionStore } from '../../remote/connections';
 import type { RemoteManager } from '../../remote/manager';
@@ -84,6 +86,24 @@ describe('remote servers (SFTP)', function () {
         }
         await vscode.workspace.getConfiguration('twinPane.remote').update('confirmFilesLargerThan', undefined, vscode.ConfigurationTarget.Global);
     });
+
+    /** A server that accepts connections and never answers. */
+    async function silentServer(): Promise<{ port: number; close(): Promise<void> }> {
+        const sockets = new Set<net.Socket>();
+        const srv = net.createServer(sock => {
+            sockets.add(sock);
+            sock.on('close', () => sockets.delete(sock));
+            sock.on('error', () => undefined);
+        });
+        await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve));
+        return {
+            port: (srv.address() as net.AddressInfo).port,
+            close: () => {
+                sockets.forEach(s => s.destroy());
+                return new Promise(resolve => srv.close(() => resolve()));
+            },
+        };
+    }
 
     after(async () => {
         await h?.close();
@@ -172,11 +192,106 @@ describe('remote servers (SFTP)', function () {
             assert.ok(h.names(1).includes('a.txt'));
         });
 
-        it('reports an unreachable server once', async () => {
+        it('an unreachable server is reported in a dialog that offers to retry, once per user action', async () => {
             const conn = await addConn({ port: 1 });
-            await h.run(() => h.p.navigate(1, remoteUri(conn.id, '/home')));
-            assert.strictEqual(h.errors().length, 1, h.errors().join('\n'));
-            assert.ok(h.errors()[0].includes('ECONNREFUSED'), h.errors()[0]);
+            const uri = remoteUri(conn.id, '/home');
+            const before = h.path(1);
+            const ds = await h.run(() => h.p.navigate(1, uri), { button: 'retry' }, 'cancel');
+            assert.strictEqual(ds[0].spec.title, 'Connection failed');
+            assert.ok(messages(ds[0].spec).some(t => t.includes('ECONNREFUSED')), JSON.stringify(ds[0].spec));
+            assert.deepStrictEqual(ds[0].spec.buttons.map((b: any) => b.id), ['retry', 'cancel']);
+            assert.strictEqual(ds[1].spec.title, 'Connection failed', 'tried again');
+            assert.strictEqual(h.path(1).toString(), before.toString(), 'pane unchanged');
+            assert.deepStrictEqual(h.errors(), [], 'cancelling is no error');
+
+            // The rest of the user action fails at once, without asking again
+            await h.run(() => h.p.navigate(1, uri));
+            assert.deepStrictEqual(h.errors(), []);
+        });
+
+        it('a connection lost during an operation asks to retry, which reconnects and repeats it', async () => {
+            const conn = await addConn();
+            const uri = remoteUri(conn.id, '/home');
+            await h.run(() => h.p.navigate(1, uri));
+            const s = await (remote as any).sessions.get(conn.id);
+            const readdir = s.readdir;
+            s.readdir = async () => {
+                s.close();
+                throw new Error('read ECONNRESET');
+            };
+            fs.writeFileSync(onServer('new.txt'), 'n');
+            try {
+                const [d] = await h.run(() => h.p.refresh(1), { button: 'retry' });
+                assert.strictEqual(d.spec.title, 'Connection lost');
+                assert.ok(JSON.stringify(d.spec.fields).includes('ECONNRESET'));
+                assert.ok(JSON.stringify(d.spec.fields).includes('/home'), 'names the path');
+            } finally {
+                s.readdir = readdir;
+                fs.rmSync(onServer('new.txt'));
+            }
+            assert.ok(h.names(1).includes('new.txt'), 'listed after reconnecting');
+            assert.deepStrictEqual(h.errors(), []);
+        });
+
+        it('several operations failing at once share one question', async () => {
+            const conn = await addConn({ port: 1 });
+            const ds = await h.run(
+                () => Promise.all([0, 1].map(i => h.p.navigate(i, remoteUri(conn.id, `/home/${i}`)))),
+                'cancel',
+            );
+            assert.strictEqual(ds.length, 1);
+            assert.deepStrictEqual(h.errors(), []);
+        });
+
+        it('shows "Connecting to..." over the pane; Cancel stops waiting', async () => {
+            const hang = await silentServer();
+            try {
+                const conn = await addConn({ port: hang.port });
+                const before = h.path(1);
+                const mark = h.posted.length;
+                const done = h.p.navigate(1, remoteUri(conn.id, '/home'));
+                const shown = await until(
+                    () => h.posted.find(m => m.type === 'connecting' && m.panes[1]?.id === conn.id),
+                    'connecting box',
+                );
+                assert.strictEqual(shown.panes[1].name, conn.name);
+                assert.strictEqual(shown.panes[0], null, 'not over the other pane');
+                await h.send({ type: 'cancelConnect', id: conn.id });
+                assert.strictEqual(await done, false);
+                assert.strictEqual(h.path(1).toString(), before.toString(), 'pane unchanged');
+                const last = h.posted.filter(m => m.type === 'connecting').pop();
+                assert.deepStrictEqual(last.panes, [null, null], 'box gone');
+                assert.deepStrictEqual(h.errors(), [], 'cancelling is no error');
+                assert.ok(!h.posted.slice(mark).some(m => m.type === 'dialog'), 'no dialog');
+            } finally {
+                await hang.close();
+            }
+        });
+
+        it('at startup, a pane waiting for its server does not hold up the other one', async () => {
+            const hang = await silentServer();
+            const work = vscode.Uri.file(path.join(local.dir, 'work'));
+            try {
+                const conn = await addConn({ port: hang.port });
+                const uri = remoteUri(conn.id, '/home');
+                const opening = PanelHarness.open(uri, work);
+                // Only the new panel shows this (the messages of the old one are still recorded
+                // until the new one is created)
+                await until(() => h.posted.find(m => m.type === 'connecting' && m.panes[0]?.id === conn.id), 'connecting box');
+                const placeholder = h.posted.find(m => m.type === 'listing' && m.pane === 0);
+                assert.strictEqual(placeholder?.path, u.displayDir(uri), 'the remote pane shows where it is going');
+                assert.deepStrictEqual(placeholder.entries, []);
+                // The local pane is listed while the server is still being connected
+                await until(() => h.posted.find(m => m.type === 'listing' && m.pane === 1 && m.path === u.displayDir(work)), 'local pane');
+                assert.ok(remote.connecting().some(c => c.id === conn.id), 'still connecting');
+                remote.cancelConnecting(conn.id);
+                h = await opening;
+                assert.strictEqual(h.path(0).toString(), vscode.Uri.file(os.homedir()).toString(), 'falls back to the home folder');
+                assert.strictEqual(h.path(1).toString(), work.toString());
+                assert.deepStrictEqual(h.errors(), []);
+            } finally {
+                await hang.close();
+            }
         });
     });
 
@@ -319,7 +434,7 @@ describe('remote servers (SFTP)', function () {
 
             assert.deepStrictEqual(
                 field(d.spec, 'servers').actions[0].menu.map((m: any) => m.id),
-                ['ssh'],
+                ['ssh', 'ftp'],
                 '"Add" asks for the connection type',
             );
             await action('add:ssh', async add => {

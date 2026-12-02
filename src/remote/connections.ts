@@ -3,14 +3,34 @@ import * as crypto from 'crypto';
 import { queueStateWrite } from '../util';
 import { setRemoteNames } from './uri';
 
-/** Kinds of servers. Only SSH so far; FTP and others go here later. */
-export type ConnectionType = 'ssh';
+/** Kinds of servers. */
+export type ConnectionType = 'ssh' | 'ftp';
 
 export const CONNECTION_TYPES: Record<ConnectionType, { label: string; defaultPort: number }> = {
     ssh: { label: 'SSH (SFTP)', defaultPort: 22 },
+    ftp: { label: 'FTP / FTPS', defaultPort: 21 },
 };
 
 export type AuthMethod = 'password' | 'key';
+
+/** FTP: no encryption, TLS after AUTH TLS on the normal port, or TLS from the start. */
+export type FtpEncryption = 'none' | 'explicit' | 'implicit';
+
+/** Port of FTP with implicit TLS (FTPS). */
+export const FTPS_IMPLICIT_PORT = 990;
+
+/** FTP: use MLSD for listings if the server offers it, always, or never (LIST). */
+export type FtpMlsd = 'auto' | 'on' | 'off';
+
+/** Encodings of file names on FTP servers (iconv-lite names) and how they are shown. */
+export const FTP_ENCODINGS: { value: string; label: string }[] = [
+    { value: 'utf8', label: 'UTF-8' },
+    { value: 'win1251', label: 'Windows-1251 (Cyrillic)' },
+    { value: 'win1252', label: 'Windows-1252 (Western)' },
+    { value: 'cp866', label: 'CP866 (DOS Cyrillic)' },
+    { value: 'cp437', label: 'CP437 (DOS US)' },
+    { value: 'latin1', label: 'ISO-8859-1 (Latin-1)' },
+];
 
 /** A named connection, created in the settings (F9, "Servers"). */
 export interface Connection {
@@ -29,8 +49,17 @@ export interface Connection {
      * VS Code's secret storage. Otherwise it is asked for once per session.
      */
     savePassword: boolean;
-    /** Fingerprint of the trusted host key ("SHA256:..."), stored on the first connection. */
+    /**
+     * SSH: fingerprint of the trusted host key ("SHA256:..."), stored on the first connection.
+     * FTPS: fingerprint of a certificate the user trusted although it could not be verified.
+     */
     hostKey?: string;
+    /** FTP: encryption; default "none". */
+    ftpEncryption?: FtpEncryption;
+    /** FTP: directory listing command; default "auto". */
+    mlsd?: FtpMlsd;
+    /** FTP: encoding of file names (see FTP_ENCODINGS); default "utf8". */
+    encoding?: string;
 }
 
 const STATE_KEY = 'twinPane.connections';

@@ -177,12 +177,50 @@ export async function readBytes(uri: vscode.Uri, watch?: TransferWatch): Promise
 
 export async function tryStat(uri: vscode.Uri): Promise<vscode.FileStat | undefined> {
     try {
-        const ext = fsExtension(uri);
-        return await (ext ? ext.provider.stat(uri) : vscode.workspace.fs.stat(uri));
+        return await anyFs.stat(uri);
     } catch {
         return undefined;
     }
 }
+
+/**
+ * vscode.workspace.fs for the operations of the panes, except that an own provider
+ * (FsExtension) is called directly: its errors keep their classes (e.g. Cancelled), and a
+ * server that cannot be reached asks whether to retry, which calls through VS Code do not
+ * (see RemoteManager.register).
+ */
+export const anyFs = {
+    async stat(uri: vscode.Uri): Promise<vscode.FileStat> {
+        const ext = fsExtension(uri);
+        return ext ? ext.provider.stat(uri) : vscode.workspace.fs.stat(uri);
+    },
+    async readDirectory(uri: vscode.Uri): Promise<[string, vscode.FileType][]> {
+        const ext = fsExtension(uri);
+        return ext ? ext.provider.readDirectory(uri) : vscode.workspace.fs.readDirectory(uri);
+    },
+    async createDirectory(uri: vscode.Uri): Promise<void> {
+        const ext = fsExtension(uri);
+        return ext ? ext.provider.createDirectory(uri) : vscode.workspace.fs.createDirectory(uri);
+    },
+    /** Creates or replaces the file. */
+    async writeFile(uri: vscode.Uri, data: Uint8Array): Promise<void> {
+        const ext = fsExtension(uri);
+        return ext ? ext.provider.writeFile(uri, data, { create: true, overwrite: true }) : vscode.workspace.fs.writeFile(uri, data);
+    },
+    /** `useTrash` only applies to providers without an FsExtension. */
+    async delete(uri: vscode.Uri, options: { recursive: boolean; useTrash: boolean }): Promise<void> {
+        const ext = fsExtension(uri);
+        return ext ? ext.provider.delete(uri, { recursive: options.recursive }) : vscode.workspace.fs.delete(uri, options);
+    },
+    async rename(from: vscode.Uri, to: vscode.Uri, options: { overwrite: boolean }): Promise<void> {
+        const ext = fsExtension(from);
+        return ext && fsExtension(to) === ext ? ext.provider.rename(from, to, options) : vscode.workspace.fs.rename(from, to, options);
+    },
+    async copy(from: vscode.Uri, to: vscode.Uri, options: { overwrite: boolean }): Promise<void> {
+        const ext = fsExtension(from);
+        return ext?.provider.copy && fsExtension(to) === ext ? ext.provider.copy(from, to, options) : vscode.workspace.fs.copy(from, to, options);
+    },
+};
 
 export function isDirStat(st: vscode.FileStat): boolean {
     return (st.type & vscode.FileType.Directory) !== 0;

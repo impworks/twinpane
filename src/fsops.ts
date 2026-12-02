@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as u from './uriUtil';
-import { fsExtension, isDirStat, isRemote, listDir, readBytes, TransferWatch, tryStat } from './fsx';
+import { anyFs, fsExtension, isDirStat, isRemote, listDir, readBytes, TransferWatch, tryStat } from './fsx';
 import { Cancelled } from './util';
 import { sameRemote } from './remote/uri';
 import * as fs from 'fs';
@@ -105,7 +105,7 @@ async function writeWithTime(
         }
         await ext.setMtime(uri, mtime).catch(ignore);
     } else {
-        await vscode.workspace.fs.writeFile(uri, data);
+        await anyFs.writeFile(uri, data);
     }
 }
 
@@ -309,7 +309,7 @@ export async function createDirectoryAny(uri: vscode.Uri, archives?: ArchiveMana
     if (isArchiveUri(uri)) {
         await needArchives(archives).createDirectory(uri);
     } else {
-        await vscode.workspace.fs.createDirectory(uri);
+        await anyFs.createDirectory(uri);
     }
 }
 
@@ -317,7 +317,7 @@ export async function writeFileAny(uri: vscode.Uri, data: Uint8Array, archives?:
     if (isArchiveUri(uri)) {
         await needArchives(archives).writeFile(uri, data, { create: true, overwrite: true });
     } else {
-        await vscode.workspace.fs.writeFile(uri, data);
+        await anyFs.writeFile(uri, data);
     }
 }
 
@@ -325,7 +325,7 @@ async function deleteAny(uri: vscode.Uri, recursive: boolean, archives?: Archive
     if (isArchiveUri(uri)) {
         await needArchives(archives).delete(uri, { recursive });
     } else {
-        await vscode.workspace.fs.delete(uri, { recursive, useTrash: false });
+        await anyFs.delete(uri, { recursive, useTrash: false });
     }
 }
 
@@ -348,14 +348,14 @@ async function copyTree(src: vscode.Uri, dest: vscode.Uri, overwrite: boolean, t
         }
         return;
     }
-    const st = await vscode.workspace.fs.stat(src);
+    const st = await anyFs.stat(src);
     const isDir = isDirStat(st);
     if (overwrite && (await tryStat(dest))) {
         await deleteAny(dest, true, t.archives);
     }
     if (isDir) {
         await createDirectoryAny(dest, t.archives);
-        for (const [name] of await vscode.workspace.fs.readDirectory(src)) {
+        for (const [name] of await anyFs.readDirectory(src)) {
             if (t.token.isCancellationRequested) {
                 throw new Cancelled();
             }
@@ -399,7 +399,7 @@ export async function transfer(
     progress: Progress,
     token: vscode.CancellationToken,
 ): Promise<TransferResult> {
-    const fs = vscode.workspace.fs;
+    const fs = anyFs;
     const result: TransferResult = { done: 0, skipped: 0 };
     let strategy = options.strategy;
     // Progress in bytes, unless the items are only renamed (moved on the same file system)
@@ -562,7 +562,7 @@ export async function deleteItems(
         } else if (local) {
             await removeLocal(uri.fsPath, token, progress);
         } else {
-            await vscode.workspace.fs.delete(uri, { recursive: true, useTrash });
+            await anyFs.delete(uri, { recursive: true, useTrash });
         }
         if (!local) {
             progress.advance?.(1);
