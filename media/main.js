@@ -32,7 +32,7 @@
      *   spacer: HTMLElement, status: HTMLElement, path: string, isRoot: boolean, raw: Entry[], entries: Entry[],
      *   cursor: number, selected: Set<string>, view: 'brief' | 'detailed', sortKey: SortKey, sortDesc: boolean,
      *   shiftMode: boolean | null, widths: number[] | null, layout: BriefLayout | null, layoutKey: string,
-     *   tasks: FolderTasks, tasksKey: string }} Pane
+     *   tasks: FolderTasks, tasksKey: string, connecting: HTMLElement, connectingId: string | null }} Pane
      * @typedef {{ id: number, title: string, detail?: string, percent?: number, speed?: number }} TaskView
      */
 
@@ -60,6 +60,8 @@
         layoutKey: '',
         tasks: noTasks(),
         tasksKey: '',
+        connecting: /** @type {HTMLElement} */ (el.querySelector('.connecting')),
+        connectingId: null,
     }));
     let active = 0;
 
@@ -701,6 +703,10 @@
                 if (!ctrl) return;
                 break;
             case 'Escape':
+                if (p.connectingId) {
+                    cancelConnect(p);
+                    break;
+                }
                 if (!p.selected.size) return;
                 p.selected.clear();
                 render(p);
@@ -1201,7 +1207,8 @@
      * @typedef {HTMLInputElement | HTMLSelectElement} DialogInput
      * @typedef {{ id: string, in?: (string | boolean)[], notIn?: (string | boolean)[] }} Condition
      * @typedef {{ input: DialogInput, wrap: HTMLElement, when?: Condition[], show?: Condition[], allowed?: { id: string, map: Record<string, string[]> },
-     *   extensionFrom?: { id: string, map: Record<string, string> }, last?: string }} DialogRule
+     *   extensionFrom?: { id: string, map: Record<string, string> }, valueFrom?: { id: string, map: Record<string, string> },
+     *   last?: string, lastValueFrom?: string }} DialogRule
      * @typedef {{ spec: DialogSpec, onDone: (r: DialogResult | undefined) => void, inputs: Map<string, DialogInput>,
      *   required: Set<string>, patterns: Map<string, RegExp>, rules: DialogRule[], box: HTMLElement,
      *   onAction?: (field: string, action: string, value?: string, values?: Record<string, string | boolean>) => void,
@@ -1336,7 +1343,9 @@
 
     /**
      * A list button with a dropdown (e.g. "Add" with the connection types); a choice is
-     * reported as "action:choiceId". Arrow keys move in the menu, Escape closes it.
+     * reported as "action:choiceId". Opening keeps the focus on the button; Down / Up go to the
+     * first / last item, arrow keys move in the menu, Escape closes it. The mouse moves the
+     * focus too, so only one item is highlighted.
      * @param {any} f @param {any} a @param {OpenDialog} d
      */
     function menuButton(f, a, d) {
@@ -1356,6 +1365,7 @@
                 b.type = 'button';
                 b.setAttribute('role', 'menuitem');
                 b.dataset.action = `${a.id}:${m.id}`;
+                b.addEventListener('mouseenter', () => b.focus());
                 b.addEventListener('click', () => {
                     show(false);
                     toggle.focus();
@@ -1369,9 +1379,20 @@
         const show = open => {
             menu.hidden = !open;
             toggle.setAttribute('aria-expanded', String(open));
-            if (open) items[0]?.focus();
         };
         toggle.addEventListener('click', () => show(menu.hidden));
+        toggle.addEventListener('keydown', e => {
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault();
+                show(true);
+                items[e.key === 'ArrowDown' ? 0 : items.length - 1]?.focus();
+            } else if (e.key === 'Escape' && !menu.hidden) {
+                // Closes the menu only, not the dialog
+                e.preventDefault();
+                e.stopPropagation();
+                show(false);
+            }
+        });
         menu.addEventListener('keydown', e => {
             const i = items.indexOf(/** @type {HTMLButtonElement} */ (e.target));
             let next = -1;
@@ -1415,8 +1436,8 @@
             const uid = `dlg-${++dialogSeq}`;
             /** @param {DialogInput} input @param {HTMLElement} wrap */
             const rule = (input, wrap) => {
-                if (f.when || f.show || f.allowed || f.extensionFrom) {
-                    d.rules.push({ input, wrap, when: f.when, show: f.show, allowed: f.allowed, extensionFrom: f.extensionFrom });
+                if (f.when || f.show || f.allowed || f.extensionFrom || f.valueFrom) {
+                    d.rules.push({ input, wrap, when: f.when, show: f.show, allowed: f.allowed, extensionFrom: f.extensionFrom, valueFrom: f.valueFrom });
                 }
             };
             switch (f.kind) {
@@ -1496,16 +1517,20 @@
                     // Nothing to choose (e.g. compression of a plain TAR, encryption "None" only)
                     select.disabled = [...select.options].filter(o => !o.disabled).length < 2;
                     if (select.disabled) wrap.classList.add('disabled');
-                    wrap.append(select);
                     if (f.info) {
-                        // Explains disabled options; reachable with Tab so the tooltip also works without a mouse
+                        // Explains disabled options; reachable with Tab so the tooltip also works without a mouse.
+                        // On one line with the dropdown, which gets shorter (also when the label is above it).
+                        const line = el('div', 'select-line');
                         const info = el('span', 'info-icon');
                         info.innerHTML = INFO_ICON;
                         info.title = f.info;
                         info.tabIndex = 0;
                         info.setAttribute('role', 'img');
                         info.setAttribute('aria-label', f.info);
-                        wrap.append(info);
+                        line.append(select, info);
+                        wrap.append(line);
+                    } else {
+                        wrap.append(select);
                     }
                     parent.append(wrap);
                     d.inputs.set(f.id, select);
@@ -1922,6 +1947,16 @@
                     }
                     r.last = now;
                 }
+                if (r.valueFrom && input instanceof HTMLInputElement) {
+                    // e.g. the default port of the chosen encryption, unless another port was typed
+                    const now = String(inputValue(d.inputs.get(r.valueFrom.id)) ?? '');
+                    if (r.lastValueFrom !== undefined && r.lastValueFrom !== now) {
+                        const from = r.valueFrom.map[r.lastValueFrom];
+                        const to = r.valueFrom.map[now];
+                        if (from !== undefined && to !== undefined && input.value.trim() === from) input.value = to;
+                    }
+                    r.lastValueFrom = now;
+                }
             }
         }
     }
@@ -2177,6 +2212,43 @@
         if (e.target === modalEl) e.preventDefault();
     });
 
+    // ------------------------------------------------------------ connecting
+
+    /**
+     * The "Connecting to..." box over a pane whose server is being connected; the pane itself
+     * (and the other one) stays usable. Cancel or Escape stops waiting.
+     * @param {{ panes: ({ id: string, name: string } | null)[] }} m
+     */
+    function applyConnecting(m) {
+        panes.forEach((p, i) => {
+            const c = m.panes[i] ?? null;
+            // Unchanged: the box stays, so the spinner does not restart
+            if (c && c.id === p.connectingId) return;
+            p.connectingId = c ? c.id : null;
+            if (!c) {
+                p.connecting.hidden = true;
+                p.connecting.replaceChildren();
+                return;
+            }
+            const box = el('div', 'connecting-box');
+            box.setAttribute('role', 'status');
+            const cancel = /** @type {HTMLButtonElement} */ (el('button', 'secondary', 'Cancel'));
+            cancel.type = 'button';
+            cancel.title = 'Stop connecting (Esc)';
+            // Keeps the focus where the keyboard handling of the panes expects it
+            cancel.addEventListener('mousedown', ev => ev.preventDefault());
+            cancel.addEventListener('click', () => cancelConnect(p));
+            box.append(el('span', 'spinner'), el('span', 'label', `Connecting to ${c.name}...`), cancel);
+            p.connecting.replaceChildren(box);
+            p.connecting.hidden = false;
+        });
+    }
+
+    /** @param {Pane} p */
+    function cancelConnect(p) {
+        if (p.connectingId) vscode.postMessage({ type: 'cancelConnect', id: p.connectingId });
+    }
+
     // -------------------------------------------------------------- messages
 
     /** @param {{pane: number, path: string, isRoot: boolean, entries: Entry[], focus?: string, clearSelection?: boolean}} m */
@@ -2245,6 +2317,9 @@
                 break;
             case 'showTasks':
                 openTasks();
+                break;
+            case 'connecting':
+                applyConnecting(m);
                 break;
             case 'setView':
                 setView(panes[active], m.view);

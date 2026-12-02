@@ -4,7 +4,7 @@ import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import * as u from './uriUtil';
-import { Entry, isDirStat, isRemote, largeFileLimit, readEntries, tryStat } from './fsx';
+import { anyFs, Entry, isDirStat, isRemote, largeFileLimit, readEntries, tryStat } from './fsx';
 import {
     ConflictAction,
     ConflictAnswer,
@@ -62,8 +62,19 @@ import {
     toEdited,
     toStored,
 } from './shortcuts';
-import { checkKeyFile, RemoteManager, RemotePrompts } from './remote/manager';
-import { AuthMethod, Connection, CONNECTION_TYPES, ConnectionStore, ConnectionType } from './remote/connections';
+import { checkKeyFile, isAnonymous, RemoteManager, RemotePrompts } from './remote/manager';
+import type { HostKeyInfo } from './remote/session';
+import {
+    AuthMethod,
+    Connection,
+    CONNECTION_TYPES,
+    ConnectionStore,
+    ConnectionType,
+    FTP_ENCODINGS,
+    FtpEncryption,
+    FtpMlsd,
+    FTPS_IMPLICIT_PORT,
+} from './remote/connections';
 import { remoteId } from './remote/uri';
 import { StubSpec, Task, TaskManager, TaskSpec } from './tasks';
 
@@ -128,6 +139,11 @@ type DialogField =
           show?: Condition[];
           /** Replaces the extension when select `id` changes; `map` gives the extension per value. */
           extensionFrom?: { id: string; map: Record<string, string> };
+          /**
+           * When select `id` changes, a value that is still the one `map` gives for the previous
+           * choice is replaced by the one for the new choice (e.g. the default port).
+           */
+          valueFrom?: { id: string; map: Record<string, string> };
           /** A button next to the input, e.g. "Browse..."; reported like status field actions. */
           button?: { id: string; label: string; title?: string };
       }
@@ -340,6 +356,20 @@ function sameHost(a: { host: string; port: number }, b: { host: string; port: nu
     return a.host.toLowerCase() === b.host.toLowerCase() && a.port === b.port;
 }
 
+/** The FTP options of the connection dialog, checked. */
+function ftpOptions(values: Record<string, string | boolean>): Pick<Connection, 'ftpEncryption' | 'mlsd' | 'encoding'> {
+    const encryptions: FtpEncryption[] = ['none', 'explicit', 'implicit'];
+    const mlsds: FtpMlsd[] = ['auto', 'on', 'off'];
+    const enc = values.ftpEncryption as FtpEncryption;
+    const mlsd = values.mlsd as FtpMlsd;
+    const encoding = String(values.encoding ?? '');
+    return {
+        ftpEncryption: encryptions.includes(enc) ? enc : 'none',
+        mlsd: mlsds.includes(mlsd) ? mlsd : 'auto',
+        encoding: FTP_ENCODINGS.some(e => e.value === encoding) ? encoding : 'utf8',
+    };
+}
+
 /** The password or passphrase typed in the connection dialog; not trimmed (spaces can be part of it). */
 function typedSecret(values: Record<string, string | boolean>, auth: AuthMethod): string {
     return String((auth === 'password' ? values.password : values.passphrase) ?? '');
@@ -426,7 +456,9 @@ type Inbound =
     /** "Edit list..." in the menu of a folder shortcut. */
     | { type: 'editShortcuts'; slot: number }
     /** Cancel a running task (confirmed in the task list, F10). */
-    | { type: 'cancelTask'; id: number };
+    | { type: 'cancelTask'; id: number }
+    /** "Cancel" on the "Connecting to..." box of a pane. */
+    | { type: 'cancelConnect'; id: string };
 
 interface NavOptions {
     /** Name to put the cursor on. */
@@ -435,6 +467,8 @@ interface NavOptions {
 }
 
 const PATHS_KEY = 'twinPane.paths';
+/** The "connecting" message state without any "Connecting to..." box. */
+const NO_CONNECTING = JSON.stringify([null, null]);
 const VIEWS_KEY = 'twinPane.views';
 const SHORTCUTS_KEY = 'twinPane.folderShortcuts';
 const FOCUS_CONTEXT = 'twinPane.focused';
@@ -487,6 +521,10 @@ export class FileManagerPanel {
     private readonly navSeq = [0, 0];
     /** Per pane: the folder being read by the latest navigation, until it is shown. */
     private readonly navTarget: (vscode.Uri | undefined)[] = [undefined, undefined];
+    /** Per pane: a server whose home folder is being looked up to be shown (Alt+F1). */
+    private readonly resolving: (string | undefined)[] = [undefined, undefined];
+    /** The "Connecting to..." boxes as last sent to the webview, see postConnecting. */
+    private connectingKey = NO_CONNECTING;
 
     static show(services: Services): void {
         if (this.current) {
@@ -533,6 +571,7 @@ export class FileManagerPanel {
             vscode.window.onDidChangeActiveColorTheme(() => this.reloadIcons().catch(showError)),
             this.tasks.onDidChange(() => this.tasksChanged()),
             this.tasks,
+            services.remote.onDidChangeConnecting(() => this.postConnecting()),
         );
         services.archives.passwordPrompt = this.askPassword;
         services.remote.prompts = this.remotePrompts;
@@ -856,6 +895,9 @@ export class FileManagerPanel {
             return r ? String(r.values.secret ?? '') : undefined;
         },
         hostKey: async (conn, key, known) => {
+            if (key.kind === 'certificate') {
+                return this.certificatePrompt(conn, key, known);
+            }
             const rows: [string, string][] = [
                 ['Server', `${conn.host}:${conn.port}`],
                 ['Key type', key.algorithm],
@@ -894,7 +936,69 @@ export class FileManagerPanel {
             });
             return r?.button === 'trust';
         },
+        failure: async (conn, failure) => {
+            const where = `${conn.user ? `${conn.user}@` : ''}${conn.host}:${conn.port}`;
+            const r = await this.dialog({
+                title: failure.kind === 'connect' ? 'Connection failed' : 'Connection lost',
+                fields: [
+                    {
+                        kind: 'message',
+                        text:
+                            failure.kind === 'connect'
+                                ? `Cannot connect to ${conn.name}.`
+                                : `The connection to ${conn.name} was lost. Retrying connects again and repeats the interrupted step.`,
+                    },
+                    {
+                        kind: 'info',
+                        rows: [
+                            ['Server', where],
+                            ...(failure.path ? [['Path', failure.path] as [string, string]] : []),
+                        ],
+                    },
+                    { kind: 'message', text: failure.error.message, error: true },
+                ],
+                buttons: [{ id: 'retry', label: 'Retry', primary: true }, CANCEL],
+            });
+            return r?.button === 'retry';
+        },
     };
+
+    /** Trust a TLS certificate (FTPS) that cannot be verified? `known`: the one trusted before. */
+    private async certificatePrompt(conn: Connection, cert: HostKeyInfo, known: string | undefined): Promise<boolean> {
+        const rows: [string, string][] = [['Server', `${conn.host}:${conn.port}`], ...(cert.details ?? []), ['SHA-256 fingerprint', cert.fingerprint]];
+        if (known) {
+            rows.push(['Trusted before', known]);
+        }
+        const r = await this.dialog({
+            title: known ? 'Certificate changed' : 'Certificate cannot be verified',
+            wide: true,
+            fields: [
+                known
+                    ? {
+                          kind: 'message',
+                          error: true,
+                          text:
+                              `The certificate of ${conn.name} cannot be verified and is not the one trusted before. Someone ` +
+                              'could be intercepting the connection. Only continue if you know why it changed.',
+                      }
+                    : {
+                          kind: 'message',
+                          text:
+                              `The certificate of ${conn.name} cannot be verified. Connect only if the fingerprint is the ` +
+                              'one of your server; it is remembered for later connections.',
+                      },
+                { kind: 'info', rows },
+            ],
+            // Enter must not accept a changed certificate
+            buttons: known
+                ? [
+                      { id: 'trust', label: 'Trust the new certificate', danger: true },
+                      { id: 'cancel', label: 'Cancel', primary: true },
+                  ]
+                : [{ id: 'trust', label: 'Trust and connect', primary: true }, CANCEL],
+        });
+        return r?.button === 'trust';
+    }
 
     /** Archive options shared by the "Add files to archive" and "Create archive" dialogs. */
     private archiveOptionFields(
@@ -1006,16 +1110,13 @@ export class FileManagerPanel {
                 this.postConfig();
                 this.post({ type: 'viewState', panes: this.services.context.globalState.get<PaneView[]>(VIEWS_KEY) });
                 await this.loadIcons();
-                for (const i of [0, 1]) {
-                    // A server is only reconnected if that needs no question (saved password, known host)
-                    const id = remoteId(this.paths[i]);
-                    const restore = !id || (await this.services.remote.canConnectQuietly(id));
-                    if (!restore || !(await this.navigate(i, this.paths[i], {}, true))) {
-                        await this.navigate(i, vscode.Uri.file(os.homedir()));
-                    }
-                }
-                this.post({ type: 'setActive', pane: this.active });
+                // A (re)loaded webview shows none
+                this.connectingKey = NO_CONNECTING;
+                this.postConnecting();
                 this.markReady();
+                // Side by side: a pane waiting for a server does not hold up the other one
+                await Promise.all([0, 1].map(i => this.restorePane(i)));
+                this.post({ type: 'setActive', pane: this.active });
                 break;
             case 'state':
                 this.ui = m.state;
@@ -1043,7 +1144,21 @@ export class FileManagerPanel {
                 const item = this.sourceItems[m.index];
                 if (item) {
                     // e.g. the home folder of a server, known once connected
-                    const uri = item.resolve ? await item.resolve() : item.uri;
+                    let uri = item.uri;
+                    if (item.resolve) {
+                        const seq = this.navSeq[pane];
+                        this.resolving[pane] = remoteId(item.uri);
+                        this.postConnecting();
+                        try {
+                            uri = await item.resolve();
+                        } finally {
+                            this.resolving[pane] = undefined;
+                            this.postConnecting();
+                        }
+                        if (seq !== this.navSeq[pane]) {
+                            break; // the pane went elsewhere meanwhile
+                        }
+                    }
                     await this.navigate(pane, uri, { clearSelection: true });
                 }
                 break;
@@ -1095,6 +1210,58 @@ export class FileManagerPanel {
             case 'cancelTask':
                 this.tasks.cancel(Number(m.id));
                 break;
+            case 'cancelConnect':
+                this.services.remote.cancelConnecting(String(m.id));
+                break;
+        }
+    }
+
+    /**
+     * Shows the folder of the pane from the last session. A server is only reconnected if
+     * that needs no question (saved password, known host); meanwhile the pane shows the path
+     * with the "Connecting to..." box. Falls back to the home folder.
+     */
+    private async restorePane(pane: number): Promise<void> {
+        const uri = this.paths[pane];
+        const id = remoteId(uri);
+        if (id && (await this.services.remote.canConnectQuietly(id))) {
+            if (!this.services.remote.isConnected(id)) {
+                this.post({ type: 'listing', pane, path: u.displayDir(uri), isRoot: true, entries: [] });
+            }
+            if (await this.navigate(pane, uri, {}, true)) {
+                return;
+            }
+        } else if (!id && (await this.navigate(pane, uri, {}, true))) {
+            return;
+        }
+        await this.navigate(pane, vscode.Uri.file(os.homedir()));
+    }
+
+    /**
+     * The "Connecting to..." box over each pane: shown while the server of the folder the pane
+     * shows or is opening is being connected. A connection the panes started for something
+     * else (e.g. a path typed in the copy dialog) is shown over the active pane.
+     */
+    private postConnecting(): void {
+        const attempts = this.services.remote.connecting();
+        const panes: ({ id: string; name: string } | null)[] = [null, null];
+        for (const a of attempts) {
+            let shown = false;
+            for (const i of [0, 1]) {
+                const waits = this.resolving[i] ?? remoteId(this.navTarget[i] ?? this.paths[i]);
+                if (waits === a.id) {
+                    panes[i] = { id: a.id, name: a.name };
+                    shown = true;
+                }
+            }
+            if (!shown && a.interactive && !panes[this.active]) {
+                panes[this.active] = { id: a.id, name: a.name };
+            }
+        }
+        const key = JSON.stringify(panes);
+        if (key !== this.connectingKey) {
+            this.connectingKey = key;
+            this.post({ type: 'connecting', panes });
         }
     }
 
@@ -1106,6 +1273,7 @@ export class FileManagerPanel {
     private async navigate(pane: number, uri: vscode.Uri, opts: NavOptions = {}, silent = false): Promise<boolean> {
         const seq = ++this.navSeq[pane];
         this.navTarget[pane] = uri;
+        this.postConnecting();
         const current = () => seq === this.navSeq[pane];
         let entries: Entry[];
         try {
@@ -1115,6 +1283,7 @@ export class FileManagerPanel {
                 return true;
             }
             this.navTarget[pane] = undefined;
+            this.postConnecting();
             // e.g. the password prompt of a server was cancelled
             if (!silent && !(e instanceof Cancelled)) {
                 showError(new Error(`Cannot read ${u.displayPath(uri)}: ${e instanceof Error ? e.message : e}`));
@@ -1125,6 +1294,7 @@ export class FileManagerPanel {
             return true;
         }
         this.navTarget[pane] = undefined;
+        this.postConnecting();
         for (const e of entries) {
             e.icon = this.icons.resolve(e.name, e.dir);
         }
@@ -1548,7 +1718,7 @@ export class FileManagerPanel {
         const sources = names.map(n => vscode.Uri.joinPath(this.paths[src], n));
         try {
             if (intoDir && !exists) {
-                await vscode.workspace.fs.createDirectory(target);
+                await anyFs.createDirectory(target);
             }
             await vscode.window.withProgress(
                 { location: vscode.ProgressLocation.Notification, title: 'Creating links', cancellable: true },
@@ -2261,6 +2431,8 @@ export class FileManagerPanel {
         switch (type) {
             case 'ssh':
                 return this.editSshConnection(existing);
+            case 'ftp':
+                return this.editFtpConnection(existing);
         }
     }
 
@@ -2398,7 +2570,7 @@ export class FileManagerPanel {
                         const show = (state: FooterUpdate['state'], text: string) => update({ kind: 'footer', id: 'test', state, text });
                         show('busy', 'Connecting...');
                         try {
-                            const { conn, secret } = await this.connectionForTest(current ?? {}, existing, savedSecret, tested);
+                            const { conn, secret } = await this.connectionForTest('ssh', current ?? {}, existing, savedSecret, tested);
                             const home = await this.services.remote.testDraft(conn, secret, hostKey => {
                                 tested = { host: conn.host, port: conn.port, hostKey };
                             });
@@ -2428,7 +2600,168 @@ export class FileManagerPanel {
             }
             values = r.values;
             try {
-                const { conn, secret } = await this.connectionFromValues(values, existing, savedSecret);
+                const { conn, secret } = await this.connectionFromValues('ssh', values, existing, savedSecret);
+                if (tested && sameHost(tested, conn)) {
+                    conn.hostKey = tested.hostKey;
+                }
+                await store.save(conn, secret);
+                return true;
+            } catch (e) {
+                error = errorMessage(e);
+            }
+        }
+    }
+
+    private async editFtpConnection(existing: Connection | undefined): Promise<boolean> {
+        const store = this.services.remote.store;
+        const savedSecret = existing?.savePassword ? await store.hasSecret(existing.id) : false;
+        /** The certificate trusted while testing, saved with the connection if host and port stay. */
+        let tested: HostKeyOf | undefined;
+        let values: Record<string, string | boolean> = {
+            name: existing?.name ?? '',
+            ftpEncryption: existing?.ftpEncryption ?? 'none',
+            host: existing?.host ?? '',
+            port: String(existing?.port ?? CONNECTION_TYPES.ftp.defaultPort),
+            user: existing && existing.user !== 'anonymous' ? existing.user : '',
+            password: '',
+            savePassword: existing ? existing.savePassword : true,
+            mlsd: existing?.mlsd ?? 'auto',
+            encoding: existing?.encoding ?? 'utf8',
+        };
+        const defaultPorts = { none: String(CONNECTION_TYPES.ftp.defaultPort), explicit: String(CONNECTION_TYPES.ftp.defaultPort), implicit: String(FTPS_IMPLICIT_PORT) };
+        let error: string | undefined;
+        for (;;) {
+            const str = (k: string) => String(values[k] ?? '');
+            const r = await this.dialog(
+                {
+                    title: existing ? `Edit connection "${existing.name}"` : `Add ${CONNECTION_TYPES.ftp.label} connection`,
+                    fields: [
+                        ...(error ? [{ kind: 'message' as const, text: error, error: true }] : []),
+                        { kind: 'text', id: 'name', label: 'Name (shown in Alt+F1)', value: str('name'), required: true },
+                        {
+                            kind: 'group',
+                            label: 'Server',
+                            fields: [
+                                {
+                                    kind: 'select',
+                                    id: 'ftpEncryption',
+                                    label: 'Encryption',
+                                    value: str('ftpEncryption'),
+                                    options: [
+                                        { value: 'none', label: 'None (plain FTP)' },
+                                        { value: 'explicit', label: 'TLS/SSL explicit (AUTH TLS)' },
+                                        { value: 'implicit', label: 'TLS/SSL implicit (port 990)' },
+                                    ],
+                                    info: 'Plain FTP sends the password and the files unencrypted.',
+                                },
+                                {
+                                    kind: 'row',
+                                    widths: [3, 1],
+                                    fields: [
+                                        {
+                                            kind: 'text',
+                                            id: 'host',
+                                            label: 'Host name or IP address',
+                                            value: str('host'),
+                                            required: true,
+                                            mono: true,
+                                            placeholder: 'ftp.example.com',
+                                        },
+                                        {
+                                            kind: 'text',
+                                            id: 'port',
+                                            label: 'Port',
+                                            value: str('port'),
+                                            required: true,
+                                            mono: true,
+                                            pattern: '^\\s*\\d{1,5}\\s*$',
+                                            valueFrom: { id: 'ftpEncryption', map: defaultPorts },
+                                        },
+                                    ],
+                                },
+                            ],
+                        },
+                        {
+                            kind: 'group',
+                            label: 'Authentication',
+                            fields: [
+                                {
+                                    kind: 'row',
+                                    widths: [1, 1],
+                                    fields: [
+                                        { kind: 'text', id: 'user', label: 'Username', value: str('user'), mono: true, placeholder: 'anonymous' },
+                                        {
+                                            kind: 'password',
+                                            id: 'password',
+                                            label: 'Password',
+                                            value: str('password'),
+                                            placeholder: savedSecret ? 'Saved - leave empty to keep it' : undefined,
+                                        },
+                                    ],
+                                },
+                                {
+                                    kind: 'checkbox',
+                                    id: 'savePassword',
+                                    label: 'Save password',
+                                    value: values.savePassword === true,
+                                    title: 'Otherwise it is asked for once per session',
+                                },
+                            ],
+                        },
+                        {
+                            kind: 'group',
+                            label: 'Options',
+                            // Label left, dropdown right
+                            fields: [
+                                {
+                                    kind: 'select',
+                                    id: 'mlsd',
+                                    label: 'Use MLSD for listings',
+                                    value: str('mlsd'),
+                                    options: [
+                                        { value: 'auto', label: 'Auto (if the server has it)' },
+                                        { value: 'on', label: 'On' },
+                                        { value: 'off', label: 'Off (LIST)' },
+                                    ],
+                                    info: 'MLSD gives exact sizes and times. Turn it off for servers with a broken MLSD.',
+                                },
+                                {
+                                    kind: 'select',
+                                    id: 'encoding',
+                                    label: 'File name encoding',
+                                    value: str('encoding'),
+                                    options: FTP_ENCODINGS,
+                                },
+                            ],
+                        },
+                    ],
+                    footer: { id: 'test', label: 'Test', title: 'Connect to the server with these settings and disconnect again' },
+                    buttons: [{ id: 'ok', label: existing ? 'Save' : 'Add', primary: true }, CANCEL],
+                },
+                async (field, _action, update, _setValue, _value, current) => {
+                    if (field !== 'test') {
+                        return;
+                    }
+                    const show = (state: FooterUpdate['state'], text: string) => update({ kind: 'footer', id: 'test', state, text });
+                    show('busy', 'Connecting...');
+                    try {
+                        const { conn, secret } = await this.connectionForTest('ftp', current ?? {}, existing, savedSecret, tested);
+                        const home = await this.services.remote.testDraft(conn, secret, hostKey => {
+                            tested = { host: conn.host, port: conn.port, hostKey };
+                        });
+                        show('ok', `Connected. Home folder: ${home}`);
+                    } catch (e) {
+                        // A cancelled password prompt or certificate question: no result
+                        show(e instanceof Cancelled ? 'ok' : 'error', e instanceof Cancelled ? '' : errorMessage(e));
+                    }
+                },
+            );
+            if (!r) {
+                return false;
+            }
+            values = r.values;
+            try {
+                const { conn, secret } = await this.connectionFromValues('ftp', values, existing, savedSecret);
                 if (tested && sameHost(tested, conn)) {
                     conn.hostKey = tested.hostKey;
                 }
@@ -2445,9 +2778,10 @@ export class FileManagerPanel {
      * private key, if one is used.
      */
     private async serverFromValues(
+        type: ConnectionType,
         values: Record<string, string | boolean>,
         passphrase: string | undefined,
-    ): Promise<Pick<Connection, 'host' | 'port' | 'user' | 'auth' | 'keyFile'>> {
+    ): Promise<Pick<Connection, 'host' | 'port' | 'user' | 'auth' | 'keyFile' | 'ftpEncryption' | 'mlsd' | 'encoding'>> {
         const str = (k: string) => String(values[k] ?? '').trim();
         const host = str('host');
         if (!host || /\s/.test(host)) {
@@ -2456,6 +2790,10 @@ export class FileManagerPanel {
         const port = Number(str('port'));
         if (!Number.isInteger(port) || port < 1 || port > 65535) {
             throw new Error('The port must be a number from 1 to 65535.');
+        }
+        if (type === 'ftp') {
+            // No user name: anonymous FTP
+            return { host, port, user: str('user') || 'anonymous', auth: 'password', ...ftpOptions(values) };
         }
         const user = str('user');
         if (!user) {
@@ -2477,6 +2815,7 @@ export class FileManagerPanel {
 
     /** Checks the values of the connection dialog; `secret`: see ConnectionStore.save. */
     private async connectionFromValues(
+        type: ConnectionType,
         values: Record<string, string | boolean>,
         existing: Connection | undefined,
         savedSecret: boolean,
@@ -2490,7 +2829,7 @@ export class FileManagerPanel {
         const auth: AuthMethod = values.auth === 'key' ? 'key' : 'password';
         const savePassword = auth === 'password' ? values.savePassword === true : values.savePassphrase === true;
         const typed = typedSecret(values, auth);
-        const server = await this.serverFromValues(values, savePassword && typed ? typed : undefined);
+        const server = await this.serverFromValues(type, values, savePassword && typed ? typed : undefined);
 
         let secret: string | null | undefined;
         if (!savePassword) {
@@ -2499,6 +2838,8 @@ export class FileManagerPanel {
             secret = typed;
         } else if (savedSecret && existing?.auth === auth) {
             secret = undefined; // keep the saved one
+        } else if (isAnonymous({ type, user: server.user })) {
+            secret = null; // the usual anonymous password is sent
         } else if (auth === 'password') {
             throw new Error('Enter the password to save it, or clear "Save password" to be asked when connecting.');
         } else {
@@ -2508,7 +2849,7 @@ export class FileManagerPanel {
         const conn: Connection = {
             id: existing?.id ?? ConnectionStore.newId(),
             name,
-            type: 'ssh',
+            type,
             ...server,
             savePassword: savePassword && secret !== null,
             // A different server has a different key
@@ -2522,6 +2863,7 @@ export class FileManagerPanel {
      * to try first: the typed one (saved or not), else the saved one. The name is not checked.
      */
     private async connectionForTest(
+        type: ConnectionType,
         values: Record<string, string | boolean>,
         existing: Connection | undefined,
         savedSecret: boolean,
@@ -2529,7 +2871,7 @@ export class FileManagerPanel {
     ): Promise<{ conn: Connection; secret: string | undefined }> {
         const auth: AuthMethod = values.auth === 'key' ? 'key' : 'password';
         let secret: string | undefined = typedSecret(values, auth) || undefined;
-        const server = await this.serverFromValues(values, secret);
+        const server = await this.serverFromValues(type, values, secret);
         if (secret === undefined && existing && savedSecret && existing.auth === auth) {
             secret = await this.services.remote.store.getSecret(existing.id);
         }
@@ -2537,7 +2879,7 @@ export class FileManagerPanel {
         const conn: Connection = {
             id: existing?.id ?? 'test',
             name: String(values.name ?? '').trim() || server.host,
-            type: 'ssh',
+            type,
             ...server,
             savePassword: false,
             hostKey: known?.hostKey,
@@ -2870,6 +3212,7 @@ export class FileManagerPanel {
         <div class="cols"></div>
         <div class="list"><div class="spacer"></div></div>
         <div class="status"></div>
+        <div class="connecting" hidden></div>
       </section>`;
         // F1..F10; main.js fills in the label of the layer that matches the held modifier keys
         const keys = Array.from({ length: 10 }, (_, i) =>

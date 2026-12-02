@@ -4,6 +4,10 @@
 
 import * as crypto from 'crypto';
 import { Client, SFTPWrapper, Stats } from 'ssh2';
+import { AuthenticationError, HostKeyInfo, HostKeyRejected, RemoteError, RemoteSession, TransferWatch } from './session';
+
+export { AuthenticationError, HostKeyRejected };
+export type { HostKeyInfo, TransferWatch };
 
 /** Size of one read / write request; ssh2 splits it further if the server needs that. */
 const CHUNK = 64 * 1024;
@@ -30,23 +34,6 @@ export interface SshConnectOptions {
     timeoutMs?: number;
 }
 
-export interface HostKeyInfo {
-    /** "SHA256:..." as shown by OpenSSH. */
-    fingerprint: string;
-    /** e.g. "ssh-ed25519". */
-    algorithm: string;
-}
-
-/** The server did not accept the user name and password or key. */
-export class AuthenticationError extends Error {}
-
-/** The host key is not (or no longer) the trusted one. */
-export class HostKeyRejected extends Error {
-    constructor(readonly key: HostKeyInfo) {
-        super(`The host key ${key.fingerprint} is not trusted.`);
-    }
-}
-
 /** Fingerprint and type of a public key blob as sent by the server. */
 export function describeHostKey(key: Buffer): HostKeyInfo {
     const fingerprint = 'SHA256:' + crypto.createHash('sha256').update(key).digest('base64').replace(/=+$/, '');
@@ -57,20 +44,24 @@ export function describeHostKey(key: Buffer): HostKeyInfo {
             algorithm = key.subarray(4, 4 + len).toString('latin1');
         }
     }
-    return { fingerprint, algorithm };
+    return { kind: 'key', fingerprint, algorithm };
 }
 
 type Cb<T> = (err: Error | undefined | null, value: T) => void;
 
-/** Progress and cancellation of a file transfer. */
-export interface TransferWatch {
-    /** Bytes transferred since the last call. */
-    onBytes(n: number): void;
-    /** Throws if the transfer is to stop (e.g. cancelled by the user). */
-    check(): void;
+/** SFTP status errors that mean "not found" or "no permission" as RemoteError. */
+function sftpError(e: Error): Error {
+    const code = (e as { code?: unknown }).code;
+    if (code === SFTP_NO_SUCH_FILE) {
+        return new RemoteError('notFound', e.message);
+    }
+    if (code === SFTP_PERMISSION_DENIED) {
+        return new RemoteError('denied', e.message);
+    }
+    return e;
 }
 
-export class SftpSession {
+export class SftpSession implements RemoteSession {
     private closed = false;
     private readonly closeListeners: (() => void)[] = [];
 
@@ -172,7 +163,7 @@ export class SftpSession {
         if (this.closed) {
             return Promise.reject(new Error('The connection was closed.'));
         }
-        return new Promise((resolve, reject) => fn((err, value) => (err ? reject(err) : resolve(value))));
+        return new Promise((resolve, reject) => fn((err, value) => (err ? reject(sftpError(err)) : resolve(value))));
     }
 
     stat(p: string): Promise<Stats> {

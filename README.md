@@ -18,12 +18,12 @@ Features:
     * Multi-volume archives
 * Remote servers:
     * SSH (SFTP) connections with password or private key
+    * FTP and FTPS (explicit or implicit TLS) connections
     * Browse, copy, move, rename, delete and edit files on the server
 
 Planned in upcoming releases:
 
 * Browse network shares
-* FTP / FTPS servers
 
 ## Keys
 
@@ -136,9 +136,9 @@ then replaces the archive, so a failed operation leaves the archive unchanged.
 
 ## Remote servers
 
-Connections are created in the settings (F9, "Servers"): a name, the host and port, the user
-name, and either a password or a private key file (OpenSSH, PEM or PuTTY format) with its
-passphrase. They appear in the "Servers" group of Alt+F1; picking one opens the home folder
+Connections are created in the settings (F9, "Servers", "Add"): SSH (SFTP) or FTP / FTPS.
+SSH connections have a name, the host and port, the user name, and either a password or a
+private key file (OpenSSH, PEM or PuTTY format) with its passphrase. They appear in the "Servers" group of Alt+F1; picking one opens the home folder
 on the server. Paths on a server are shown and typed as `name:/path` (in the copy dialog, for
 example); in a pane on a server, `/path` is absolute on that server.
 
@@ -155,7 +155,32 @@ example); in a pane on a server, `/path` is absolute on that server.
   searching for text on a server.
 - F4 opens a file from the server in an editor tab and saves it back. Enter downloads it to a
   temporary folder and opens it with the system's default application.
+- While a server is being connected, the pane shows "Connecting to ..." with a Cancel button
+  (or Escape); the other pane stays usable. At startup, a pane that was on a server reconnects
+  in the background if that needs no question, and otherwise opens the home folder.
+- If a server cannot be reached, or the connection breaks during an operation, a dialog
+  explains what happened and offers Retry (connects again and repeats the interrupted step) or
+  Cancel. Editor tabs of server files report such errors through VS Code instead.
 - Not available on servers yet: file attributes (Ctrl+A), links (Alt+F6), entering archives.
+
+FTP connections have a name, the encryption, host, port, user name and password, and two
+options:
+
+- Encryption: none (plain FTP: password and files are sent unencrypted), TLS/SSL explicit
+  (`AUTH TLS` on the normal port, 21) or TLS/SSL implicit (TLS from the start, usually port 990).
+  A certificate that cannot be verified (self-signed, issued for another host name, expired)
+  shows its fingerprint and is remembered once trusted; a changed one is refused unless confirmed.
+  The password is only sent after the certificate was accepted.
+- Without a user name, the connection is anonymous and no password is asked for.
+- "Use MLSD for listings": auto (if the server offers it), on, or off for servers whose MLSD
+  answers are broken. Without MLSD, times come from `LIST`, which shows the server's local time
+  in minutes.
+- "File name encoding": UTF-8 (default), Windows-1251, Windows-1252, CP866, CP437 or ISO-8859-1
+  for older servers.
+- Passive mode only (active mode is not supported). File transfers use a second connection, so
+  folders can still be browsed while files are copied; on servers that allow only one connection
+  per user, everything uses the first one. Modification times are kept if the server supports
+  `MFMT`.
 
 ## Settings
 

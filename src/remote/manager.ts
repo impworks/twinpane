@@ -3,6 +3,7 @@
 // to VS Code (editor tabs), and is used directly by the panes (see FsExtension in fsx.ts).
 
 import * as vscode from 'vscode';
+import { AsyncLocalStorage } from 'async_hooks';
 import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -10,8 +11,27 @@ import { utils } from 'ssh2';
 import type { Entry, FsExtension, TransferWatch } from '../fsx';
 import { Cancelled, errorMessage } from '../util';
 import { Connection, ConnectionStore } from './connections';
-import { AuthenticationError, HostKeyInfo, HostKeyRejected, SFTP_NO_SUCH_FILE, SFTP_PERMISSION_DENIED, SftpSession } from './sftp';
+import { FtpSession } from './ftp';
+import { AuthenticationError, HostKeyInfo, HostKeyRejected, RemoteError, RemoteSession } from './session';
+import { SftpSession } from './sftp';
 import { REMOTE_SCHEME, remoteId, remoteUri } from './uri';
+
+/** A server that cannot be reached, for RemotePrompts.failure. */
+export interface RemoteFailure {
+    /** connect: no session could be opened; lost: the connection broke during an operation. */
+    kind: 'connect' | 'lost';
+    error: Error;
+    /** The path the operation was working on (lost). */
+    path?: string;
+}
+
+/** A connection being opened, see RemoteManager.connecting. */
+export interface ConnectingInfo {
+    id: string;
+    name: string;
+    /** Started by the panes, not by VS Code (an editor tab). */
+    interactive: boolean;
+}
 
 /** Questions asked while connecting; the panel shows its own dialogs (see FileManagerPanel). */
 export interface RemotePrompts {
@@ -19,6 +39,8 @@ export interface RemotePrompts {
     secret(conn: Connection, what: 'password' | 'passphrase', wrong: boolean): Promise<string | undefined>;
     /** Trust this host key? `known`: the previously trusted key, if it changed. */
     hostKey(conn: Connection, key: HostKeyInfo, known: string | undefined): Promise<boolean>;
+    /** The server cannot be reached; true: try again. */
+    failure(conn: Connection, failure: RemoteFailure): Promise<boolean>;
 }
 
 /** Without a panel: VS Code's own input box and message dialog. */
@@ -33,16 +55,60 @@ const fallbackPrompts: RemotePrompts = {
     },
     async hostKey(conn, key, known) {
         const trust = 'Trust and connect';
-        const answer = await vscode.window.showWarningMessage(
-            known
-                ? `The host key of ${conn.host} has changed! Someone could be intercepting the connection. New ${key.algorithm} key: ${key.fingerprint}`
-                : `The authenticity of ${conn.host} cannot be established. ${key.algorithm} key fingerprint: ${key.fingerprint}`,
-            { modal: true },
-            trust,
-        );
+        const text =
+            key.kind === 'certificate'
+                ? known
+                    ? `The certificate of ${conn.host} has changed and cannot be verified! Someone could be intercepting the connection. SHA-256 fingerprint: ${key.fingerprint}`
+                    : `The certificate of ${conn.host} cannot be verified (${key.details?.[0]?.[1] ?? 'unknown problem'}). SHA-256 fingerprint: ${key.fingerprint}`
+                : known
+                  ? `The host key of ${conn.host} has changed! Someone could be intercepting the connection. New ${key.algorithm} key: ${key.fingerprint}`
+                  : `The authenticity of ${conn.host} cannot be established. ${key.algorithm} key fingerprint: ${key.fingerprint}`;
+        const answer = await vscode.window.showWarningMessage(text, { modal: true }, trust);
         return answer === trust;
     },
+    async failure(conn, failure) {
+        const retry = 'Retry';
+        const answer = await vscode.window.showErrorMessage(
+            failure.kind === 'connect' ? `Cannot connect to ${conn.name}.` : `The connection to ${conn.name} was lost.`,
+            { modal: true, detail: failure.error.message },
+            retry,
+        );
+        return answer === retry;
+    },
 };
+
+/**
+ * Set while VS Code itself calls the file system provider (editor tabs, workspace.fs): such
+ * calls report their errors and never ask whether to retry (see RemoteManager.register).
+ */
+const quiet = new AsyncLocalStorage<boolean>();
+
+/** Socket errors that mean the connection is gone, even if the session has not noticed yet. */
+const NETWORK_ERRORS = new Set(['ECONNRESET', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH', 'ENOTCONN']);
+
+/**
+ * Whether an error of an operation means the connection broke (and the operation may work
+ * again once reconnected), as opposed to an answer of the server such as "not found".
+ */
+function isConnectionLoss(e: unknown, s: RemoteSession): boolean {
+    if (e instanceof Cancelled || e instanceof RemoteError || e instanceof vscode.FileSystemError) {
+        return false;
+    }
+    const code = (e as { code?: unknown } | undefined)?.code;
+    return !s.alive || (typeof code === 'string' && NETWORK_ERRORS.has(code));
+}
+
+function toError(e: unknown): Error {
+    return e instanceof Error ? e : new Error(String(e));
+}
+
+/** FTP without a real account: no password is asked for. */
+export function isAnonymous(conn: Pick<Connection, 'type' | 'user'>): boolean {
+    return conn.type === 'ftp' && (conn.user === '' || conn.user.toLowerCase() === 'anonymous' || conn.user.toLowerCase() === 'ftp');
+}
+
+/** Password sent for anonymous FTP if none is set. */
+const ANONYMOUS_PASSWORD = 'anonymous@';
 
 function expandHome(p: string): string {
     return p === '~' || p.startsWith('~/') || p.startsWith('~\\') ? path.join(os.homedir(), p.slice(1)) : p;
@@ -80,14 +146,10 @@ export async function checkKeyFile(file: string, passphrase: string | undefined)
     return checkKey(data, full, passphrase || undefined);
 }
 
-/** SFTP status errors as the FileSystemErrors VS Code expects. */
+/** Errors of the sessions as the FileSystemErrors VS Code expects. */
 function fsError(e: unknown, uri: vscode.Uri): Error {
-    const code = (e as { code?: unknown }).code;
-    if (code === SFTP_NO_SUCH_FILE) {
-        return vscode.FileSystemError.FileNotFound(uri);
-    }
-    if (code === SFTP_PERMISSION_DENIED) {
-        return vscode.FileSystemError.NoPermissions(uri);
+    if (e instanceof RemoteError) {
+        return e.kind === 'notFound' ? vscode.FileSystemError.FileNotFound(uri) : vscode.FileSystemError.NoPermissions(uri);
     }
     return e instanceof Error ? e : new Error(String(e));
 }
@@ -98,7 +160,7 @@ function fileType(st: { isDirectory(): boolean; isSymbolicLink(): boolean }, lin
 
 export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
     readonly remote = true;
-    private readonly sessions = new Map<string, Promise<SftpSession>>();
+    private readonly sessions = new Map<string, Promise<RemoteSession>>();
     /** Passwords and passphrases entered in this session (not saved ones). */
     private readonly entered = new Map<string, string>();
     /**
@@ -107,6 +169,13 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
      * an operation that touches many paths does not ask or wait again for each of them.
      */
     private readonly failures = new Map<string, Error>();
+    /** Connections being opened, with the function that gives up waiting for them. */
+    private readonly attempts = new Map<string, { info: ConnectingInfo; cancel: () => void }>();
+    /** The open "retry?" question per connection, shared by all operations that failed meanwhile. */
+    private readonly asking = new Map<string, Promise<boolean>>();
+    private readonly connectingEmitter = new vscode.EventEmitter<void>();
+    /** A connection started or stopped being opened, see `connecting`. */
+    readonly onDidChangeConnecting = this.connectingEmitter.event;
     private readonly changeEmitter = new vscode.EventEmitter<vscode.FileChangeEvent[]>();
     readonly onDidChangeFile = this.changeEmitter.event;
     /** Set by the panel to show its own dialogs. */
@@ -123,19 +192,34 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
 
     dispose(): void {
         this.disposables.forEach(d => d.dispose());
-        this.changeEmitter.dispose();
-        for (const id of [...this.sessions.keys()]) {
+        for (const id of new Set([...this.sessions.keys(), ...this.attempts.keys()])) {
             this.disconnect(id);
         }
+        this.changeEmitter.dispose();
+        this.connectingEmitter.dispose();
     }
 
     /** Closes the session of a connection; the next access connects again. */
     disconnect(id: string): void {
         const s = this.sessions.get(id);
+        this.attempts.get(id)?.cancel();
         this.sessions.delete(id);
         this.entered.delete(id);
         this.failures.delete(id);
         void s?.then(x => x.close(), () => undefined);
+    }
+
+    /** The connections being opened right now. */
+    connecting(): ConnectingInfo[] {
+        return [...this.attempts.values()].map(a => a.info);
+    }
+
+    /**
+     * Stops waiting for a connection being opened: the operations waiting for it end as
+     * cancelled (and the following ones of the same user action too, see allowRetry).
+     */
+    cancelConnecting(id: string): void {
+        this.attempts.get(id)?.cancel();
     }
 
     /** A user action: failed connections may be tried again. */
@@ -150,8 +234,13 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
     /** Connecting needs no question: connected, or the password is saved or not needed. */
     async canConnectQuietly(id: string): Promise<boolean> {
         const conn = this.store.get(id);
-        if (!conn || !conn.hostKey) {
+        // SSH: a host key must be trusted. FTPS: a certificate that cannot be verified would be
+        // asked about; that is only known when connecting.
+        if (!conn || (conn.type === 'ssh' && !conn.hostKey)) {
             return false;
+        }
+        if (conn.type === 'ftp' && isAnonymous(conn)) {
+            return true;
         }
         if (this.sessions.has(id) || this.entered.has(id)) {
             return true;
@@ -205,19 +294,43 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
         }
     }
 
-    private async session(id: string): Promise<SftpSession> {
+    /**
+     * The session of a connection, connected if needed. If that fails, the user is asked
+     * whether to try again (not for calls of VS Code itself); the failure is then reported
+     * without a new attempt until the next user action (see allowRetry).
+     */
+    private async session(id: string): Promise<RemoteSession> {
+        for (;;) {
+            try {
+                return await this.openSession(id);
+            } catch (e) {
+                const error = toError(e);
+                const again = await this.askRetry(id, { kind: 'connect', error });
+                if (again) {
+                    this.failures.delete(id);
+                    continue;
+                }
+                const final = again === false ? new Cancelled() : error;
+                this.failures.set(id, final);
+                throw final;
+            }
+        }
+    }
+
+    private async openSession(id: string): Promise<RemoteSession> {
         const failure = this.failures.get(id);
         if (failure) {
             throw failure;
         }
         const existing = this.sessions.get(id);
         if (existing) {
-            const s = await existing.catch(() => undefined);
-            if (s?.alive) {
+            // A failed attempt fails all operations that waited for it
+            const s = await existing;
+            if (s.alive) {
                 return s;
             }
             if (this.sessions.get(id) !== existing) {
-                return this.session(id); // someone else reconnected meanwhile
+                return this.openSession(id); // someone else reconnected meanwhile
             }
             this.sessions.delete(id);
         }
@@ -225,12 +338,29 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
         if (!conn) {
             throw vscode.FileSystemError.Unavailable('This server connection was deleted.');
         }
-        const p = Promise.resolve(
+        // Cancel (see cancelConnecting) stops waiting; a session that still arrives is closed
+        let dropped = false;
+        let cancel: () => void = () => undefined;
+        const cancelled = new Promise<never>((_, reject) => {
+            cancel = () => {
+                dropped = true;
+                reject(new Cancelled());
+            };
+        });
+        const connecting = Promise.resolve(
             vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: `Connecting to ${conn.name}` }, () =>
                 this.connect(conn),
             ),
         );
+        void connecting.then(
+            s => dropped && s.close(),
+            () => undefined,
+        );
+        const p = Promise.race([connecting, cancelled]);
+        const attempt = { info: { id, name: conn.name, interactive: !quiet.getStore() }, cancel };
         this.sessions.set(id, p);
+        this.attempts.set(id, attempt);
+        this.connectingEmitter.fire();
         try {
             const s = await p;
             s.onClose(() => {
@@ -242,10 +372,38 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
         } catch (e) {
             if (this.sessions.get(id) === p) {
                 this.sessions.delete(id);
-                this.failures.set(id, e instanceof Error ? e : new Error(String(e)));
             }
             throw e;
+        } finally {
+            if (this.attempts.get(id) === attempt) {
+                this.attempts.delete(id);
+                this.connectingEmitter.fire();
+            }
         }
+    }
+
+    /**
+     * Asks whether to try again after a failure of the server. Undefined: not asked (VS Code
+     * calls, cancelled by the user, connection deleted). Operations failing while the
+     * question is open get the same answer.
+     */
+    private askRetry(id: string, failure: RemoteFailure): Promise<boolean | undefined> {
+        const conn = this.store.get(id);
+        if (failure.error instanceof Cancelled || quiet.getStore() || !conn) {
+            return Promise.resolve(undefined);
+        }
+        let pending = this.asking.get(id);
+        if (!pending) {
+            const asked: Promise<boolean> = (this.prompts ?? fallbackPrompts).failure(conn, failure).catch(() => false);
+            const shared = asked.finally(() => {
+                if (this.asking.get(id) === shared) {
+                    this.asking.delete(id);
+                }
+            });
+            this.asking.set(id, shared);
+            pending = shared;
+        }
+        return pending;
     }
 
     /**
@@ -256,7 +414,7 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
     private async connect(
         conn: Connection,
         draft?: { secret: string | undefined; onHostKey: (fingerprint: string) => void },
-    ): Promise<SftpSession> {
+    ): Promise<RemoteSession> {
         const prompts = this.prompts ?? fallbackPrompts;
         let secret = draft
             ? draft.secret
@@ -275,7 +433,7 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
 
         let keyData: Buffer | undefined;
         let keyFile = '';
-        if (conn.auth === 'key') {
+        if (conn.type === 'ssh' && conn.auth === 'key') {
             if (!conn.keyFile) {
                 throw new Error(`No private key file is set for "${conn.name}".`);
             }
@@ -297,18 +455,34 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
                     continue;
                 }
             } else if (secret === undefined) {
-                secret = await ask('password');
+                if (isAnonymous(conn) && !wrong) {
+                    secret = ANONYMOUS_PASSWORD;
+                } else {
+                    secret = await ask('password');
+                }
             }
             try {
-                const session = await SftpSession.connect({
-                    host: conn.host,
-                    port: conn.port,
-                    username: conn.user,
-                    password: keyData ? undefined : secret,
-                    privateKey: keyData,
-                    passphrase: keyData ? secret || undefined : undefined,
-                    acceptHostKey: key => key.fingerprint === trusted,
-                });
+                const session: RemoteSession =
+                    conn.type === 'ftp'
+                        ? await FtpSession.connect({
+                              host: conn.host,
+                              port: conn.port,
+                              user: conn.user || 'anonymous',
+                              password: secret ?? '',
+                              encryption: conn.ftpEncryption ?? 'none',
+                              mlsd: conn.mlsd ?? 'auto',
+                              encoding: conn.encoding ?? 'utf8',
+                              acceptCertificate: cert => cert.fingerprint === trusted,
+                          })
+                        : await SftpSession.connect({
+                              host: conn.host,
+                              port: conn.port,
+                              username: conn.user,
+                              password: keyData ? undefined : secret,
+                              privateKey: keyData,
+                              passphrase: keyData ? secret || undefined : undefined,
+                              acceptHostKey: key => key.fingerprint === trusted,
+                          });
                 if (asked && secret !== undefined && !draft) {
                     this.entered.set(conn.id, secret);
                     await this.store.setSecret(conn.id, secret);
@@ -340,17 +514,63 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
         }
     }
 
-    private async op<T>(uri: vscode.Uri, fn: (s: SftpSession, p: string) => Promise<T>): Promise<T> {
+    /**
+     * Runs `fn` with the session of the server of `uri`. If the connection breaks meanwhile,
+     * the user is asked whether to try again (see session); `fn` then runs again from the
+     * start on a new session.
+     */
+    private async op<T>(uri: vscode.Uri, fn: (s: RemoteSession, p: string) => Promise<T>): Promise<T> {
         const id = remoteId(uri);
         if (!id) {
             throw vscode.FileSystemError.FileNotFound(uri);
         }
-        const s = await this.session(id);
-        try {
-            return await fn(s, uri.path || '/');
-        } catch (e) {
-            throw fsError(e, uri);
+        const p = uri.path || '/';
+        for (;;) {
+            const s = await this.session(id);
+            try {
+                return await fn(s, p);
+            } catch (e) {
+                if (!isConnectionLoss(e, s)) {
+                    throw fsError(e, uri);
+                }
+                // Not used again, also if only the socket reported the problem so far
+                s.close();
+                const again = await this.askRetry(id, { kind: 'lost', error: toError(e), path: p });
+                if (again === undefined) {
+                    throw fsError(e, uri);
+                }
+                if (!again) {
+                    // The rest of the user action stops quietly too
+                    this.failures.set(id, new Cancelled());
+                    throw new Cancelled();
+                }
+            }
         }
+    }
+
+    /** `op` for a transfer: a retry takes back the bytes counted by the failed attempt. */
+    private async transferOp<T>(
+        uri: vscode.Uri,
+        watch: TransferWatch | undefined,
+        fn: (s: RemoteSession, p: string, watch: TransferWatch | undefined) => Promise<T>,
+    ): Promise<T> {
+        if (!watch) {
+            return this.op(uri, (s, p) => fn(s, p, undefined));
+        }
+        let counted = 0;
+        return this.op(uri, (s, p) => {
+            if (counted) {
+                watch.onBytes(-counted);
+                counted = 0;
+            }
+            return fn(s, p, {
+                onBytes: n => {
+                    counted += n;
+                    watch.onBytes(n);
+                },
+                check: () => watch.check(),
+            });
+        });
     }
 
     // ------------------------------------------------------- FsExtension
@@ -424,7 +644,7 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
     }
 
     async readFileWatched(uri: vscode.Uri, watch: TransferWatch): Promise<Uint8Array> {
-        return this.op(uri, (s, p) => s.readFile(p, watch));
+        return this.transferOp(uri, watch, (s, p, w) => s.readFile(p, w));
     }
 
     async writeFileWatched(uri: vscode.Uri, data: Uint8Array, watch: TransferWatch): Promise<void> {
@@ -438,7 +658,7 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
         watch?: TransferWatch,
     ): Promise<void> {
         let created = false;
-        await this.op(uri, async (s, p) => {
+        await this.transferOp(uri, watch, async (s, p, w) => {
             const st = await s.stat(p).catch(() => undefined);
             if (st?.isDirectory()) {
                 throw vscode.FileSystemError.FileIsADirectory(uri);
@@ -450,7 +670,7 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
                 throw vscode.FileSystemError.FileNotFound(uri);
             }
             created = !st;
-            await s.writeFile(p, content, watch);
+            await s.writeFile(p, content, w);
         });
         this.changeEmitter.fire([{ type: created ? vscode.FileChangeType.Created : vscode.FileChangeType.Changed, uri }]);
     }
@@ -461,7 +681,7 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
     }
 
     /** SFTP has no recursive delete. Links are removed, never followed. */
-    private async remove(s: SftpSession, p: string, recursive: boolean): Promise<void> {
+    private async remove(s: RemoteSession, p: string, recursive: boolean): Promise<void> {
         const st = await s.lstat(p);
         if (!st.isDirectory()) {
             await s.unlink(p);
@@ -499,7 +719,25 @@ export class RemoteManager implements vscode.FileSystemProvider, FsExtension {
         ]);
     }
 
+    /**
+     * Registers the provider for VS Code (editor tabs, workspace.fs). Its calls never ask
+     * whether to retry a server that cannot be reached: VS Code reports the errors itself, and
+     * e.g. an editor tab checking its file must not open dialogs. The panes call the manager
+     * directly (see fsExtension and anyFs in fsx.ts), so their operations do ask.
+     */
     static register(manager: RemoteManager): vscode.Disposable {
-        return vscode.workspace.registerFileSystemProvider(REMOTE_SCHEME, manager, { isCaseSensitive: true });
+        const q = <T>(fn: () => Promise<T>) => quiet.run(true, fn);
+        const provider: vscode.FileSystemProvider = {
+            onDidChangeFile: manager.onDidChangeFile,
+            watch: () => manager.watch(),
+            stat: uri => q(() => manager.stat(uri)),
+            readDirectory: uri => q(() => manager.readDirectory(uri)),
+            createDirectory: uri => q(() => manager.createDirectory(uri)),
+            readFile: uri => q(() => manager.readFile(uri)),
+            writeFile: (uri, content, options) => q(() => manager.writeFile(uri, content, options)),
+            delete: (uri, options) => q(() => manager.delete(uri, options)),
+            rename: (from, to, options) => q(() => manager.rename(from, to, options)),
+        };
+        return vscode.workspace.registerFileSystemProvider(REMOTE_SCHEME, provider, { isCaseSensitive: true });
     }
 }
