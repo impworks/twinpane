@@ -272,6 +272,68 @@ describe('panel: messages and navigation', () => {
         });
     });
 
+    describe('open folder in VS Code / terminal (Ctrl+Enter, Ctrl+Shift+Enter, Ctrl+Shift+T)', () => {
+        let folders: { uri: vscode.Uri; options: any }[];
+        let terminals: string[];
+
+        beforeEach(async () => {
+            h = await PanelHarness.open(left(), right());
+            folders = [];
+            terminals = [];
+            // Never reload the test window or start a real shell
+            const exec = vscode.commands.executeCommand;
+            h.replace(vscode.commands, 'executeCommand', (id: string, ...args: any[]) => {
+                if (id === 'vscode.openFolder') {
+                    folders.push({ uri: args[0], options: args[1] });
+                    return Promise.resolve();
+                }
+                return exec(id, ...args);
+            });
+            h.replace(vscode.window, 'createTerminal', (o: vscode.TerminalOptions) => {
+                terminals.push(String(o.cwd));
+                return { show: () => undefined };
+            });
+        });
+
+        it('opens the folder under the cursor in this window', async () => {
+            await h!.select(0, 'zdir');
+            await h!.panel.openFolderInVsCode(false);
+            assert.strictEqual(folders.length, 1);
+            assert.ok(same(folders[0].uri, vscode.Uri.joinPath(left(), 'zdir')));
+            assert.strictEqual(folders[0].options.forceNewWindow, false);
+        });
+
+        it('opens the current folder for ".." in a new window', async () => {
+            await h!.select(1, '..');
+            await h!.panel.openFolderInVsCode(true);
+            assert.strictEqual(folders.length, 1);
+            assert.ok(same(folders[0].uri, right()));
+            assert.strictEqual(folders[0].options.forceNewWindow, true);
+        });
+
+        it('opens a terminal in the folder under the cursor, or the current one for ".."', async () => {
+            await h!.select(0, 'zdir');
+            await h!.panel.openTerminal();
+            await h!.select(1, '..');
+            await h!.panel.openTerminal();
+            assert.deepStrictEqual(
+                terminals.map(t => t.toLowerCase()),
+                [path.join(left().fsPath, 'zdir').toLowerCase(), right().fsPath.toLowerCase()],
+            );
+        });
+
+        it('does nothing for files and unknown names', async () => {
+            await h!.select(0, 'b.txt');
+            await h!.panel.openFolderInVsCode(false);
+            await h!.panel.openTerminal();
+            await h!.select(0, 'nope');
+            await h!.panel.openFolderInVsCode(true);
+            assert.deepStrictEqual(folders, []);
+            assert.deepStrictEqual(terminals, []);
+            assert.deepStrictEqual(h!.messages, []);
+        });
+    });
+
     describe('up', () => {
         it('"up" message goes to the parent folder', async () => {
             h = await PanelHarness.open(left(), right());
@@ -363,6 +425,36 @@ describe('panel: messages and navigation', () => {
             } finally {
                 reg.dispose();
             }
+        });
+
+        it('Alt+F1 / Alt+F2 open it on the left / right pane, whichever pane is active', async () => {
+            h = await PanelHarness.open(left(), right());
+            await h.select(1, undefined);
+            let mark = h.mark();
+            await vscode.commands.executeCommand('twinPane.sourcesLeft');
+            assert.deepStrictEqual(h.since(mark, 'showSources').map(m => m.pane), [0]);
+            await h.select(0, undefined);
+            mark = h.mark();
+            await vscode.commands.executeCommand('twinPane.sourcesRight');
+            assert.deepStrictEqual(h.since(mark, 'showSources').map(m => m.pane), [1]);
+        });
+
+        it('Alt+F1 / Alt+F2 work over an open popup, but not over a dialog', async () => {
+            h = await PanelHarness.open(left(), right());
+            // The source list of the left pane is open
+            await h.send({ type: 'modal', open: true, dialog: false });
+            assert.strictEqual(h.panel.modal, true);
+            let mark = h.mark();
+            await vscode.commands.executeCommand('twinPane.sourcesRight');
+            assert.deepStrictEqual(h.since(mark, 'showSources').map(m => m.pane), [1]);
+            // Other commands are still ignored
+            mark = h.mark();
+            await vscode.commands.executeCommand('twinPane.sources');
+            assert.deepStrictEqual(h.since(mark, 'showSources'), []);
+            // A dialog of the webview
+            await h.send({ type: 'modal', open: true, dialog: true });
+            await vscode.commands.executeCommand('twinPane.sourcesLeft');
+            assert.deepStrictEqual(h.since(mark, 'showSources'), []);
         });
 
         it('includes the built-in drive and places groups', async () => {

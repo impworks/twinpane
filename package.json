@@ -73,6 +73,16 @@
         "category": "Twin Pane"
       },
       {
+        "command": "twinPane.sourcesLeft",
+        "title": "Choose Source (Left Pane)",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.sourcesRight",
+        "title": "Choose Source (Right Pane)",
+        "category": "Twin Pane"
+      },
+      {
         "command": "twinPane.search",
         "title": "Find Files",
         "category": "Twin Pane"
@@ -120,6 +130,21 @@
       {
         "command": "twinPane.tasks",
         "title": "Running Operations",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.openFolder",
+        "title": "Open Folder in VS Code",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.openFolderNewWindow",
+        "title": "Open Folder in New VS Code Window",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.openTerminal",
+        "title": "Open Terminal in Folder",
         "category": "Twin Pane"
       },
       {
@@ -185,8 +210,13 @@
         "when": "twinPane.focused"
       },
       {
-        "command": "twinPane.sources",
+        "command": "twinPane.sourcesLeft",
         "key": "alt+f1",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.sourcesRight",
+        "key": "alt+f2",
         "when": "twinPane.focused"
       },
       {
@@ -233,6 +263,24 @@
         "command": "twinPane.attributes",
         "key": "ctrl+a",
         "mac": "cmd+a",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.openFolder",
+        "key": "ctrl+enter",
+        "mac": "cmd+enter",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.openFolderNewWindow",
+        "key": "ctrl+shift+enter",
+        "mac": "cmd+shift+enter",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.openTerminal",
+        "key": "ctrl+shift+t",
+        "mac": "cmd+shift+t",
         "when": "twinPane.focused"
       },
       {
@@ -375,6 +423,14 @@
           "when": "false"
         },
         {
+          "command": "twinPane.sourcesLeft",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.sourcesRight",
+          "when": "false"
+        },
+        {
           "command": "twinPane.search",
           "when": "false"
         },
@@ -412,6 +468,18 @@
         },
         {
           "command": "twinPane.tasks",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.openFolder",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.openFolderNewWindow",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.openTerminal",
           "when": "false"
         },
         {

@@ -2,7 +2,7 @@
 
 Two-panel file manager inside Visual Studio Code.
 
-<img width="965" height="649" alt="image" src="https://github.com/user-attachments/assets/a60cca6d-d2cc-49a4-8985-99ef9e8e69e6" />
+<a href="https://raw.githubusercontent.com/impworks/twinpane/refs/heads/main/docs/screenshots/screen1.png" target="_blank"><img width="550" alt="main view" src="https://raw.githubusercontent.com/impworks/twinpane/refs/heads/main/docs/screenshots/screen1.png" /></a>
 
 Features:
 
@@ -40,6 +40,8 @@ Planned in upcoming releases:
 | Ctrl+A | Attributes and times of the selected items (local files only) |
 | Enter, double-click | Enter folder / open file with system default app |
 | Shift+Enter | Open folder in the system's file manager (File Explorer); on `..` the current folder |
+| Ctrl+Enter / Ctrl+Shift+Enter | Open folder in VS Code, in this / a new window; on `..` the current folder (local folders only) |
+| Ctrl+Shift+T | Open a new terminal in the folder under the cursor; on `..` the current folder (local folders only) |
 | Backspace | Go up |
 | Ctrl+Up, Ctrl+PageUp | Go up (out of an archive at its root); at the root of a drive, choose a source |
 | Ctrl+PageDown | Enter folder or archive |
@@ -56,7 +58,8 @@ Planned in upcoming releases:
 | F7 | Create folder (nested with `/`) |
 | F8, Del | Delete to Recycle Bin |
 | Shift+F8, Shift+Del | Delete permanently |
-| Alt+F1, click on path | Choose source (drives, home, workspace folders) |
+| Alt+F1 / Alt+F2 | Choose source (drives, home, workspace folders) for the left / right pane; replaces the list open on the other pane |
+| Click on path | Choose source for that pane |
 | Alt+F7 | Find files (mask, text, case, location) |
 | Ctrl+R | Refresh |
 | F9 | Settings (view options, folder shortcuts, status of the 7z and rar executables, server connections) |

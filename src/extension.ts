@@ -76,6 +76,8 @@ export function activate(context: vscode.ExtensionContext): TwinPaneApi {
         'twinPane.delete': p => p.delete(false),
         'twinPane.deletePermanently': p => p.delete(true),
         'twinPane.sources': p => p.showSources(),
+        'twinPane.sourcesLeft': p => p.showSources(0),
+        'twinPane.sourcesRight': p => p.showSources(1),
         'twinPane.search': p => p.search(),
         'twinPane.enterArchive': p => p.enterArchive(),
         'twinPane.createArchive': p => p.createArchive(),
@@ -83,15 +85,20 @@ export function activate(context: vscode.ExtensionContext): TwinPaneApi {
         'twinPane.refresh': p => p.refreshAll(),
         'twinPane.attributes': p => p.attributes(),
         'twinPane.tasks': async p => p.showTasks(),
+        'twinPane.openFolder': p => p.openFolderInVsCode(false),
+        'twinPane.openFolderNewWindow': p => p.openFolderInVsCode(true),
+        'twinPane.openTerminal': p => p.openTerminal(),
         'twinPane.viewBrief': async p => p.setView('brief'),
         'twinPane.viewDetailed': async p => p.setView('detailed'),
     };
+    // Also over an open popup, which the new source list replaces (not over a dialog)
+    const overPopups = new Set(['twinPane.sourcesLeft', 'twinPane.sourcesRight']);
     for (const [id, run] of Object.entries(panelCommands)) {
         context.subscriptions.push(
             vscode.commands.registerCommand(id, async () => {
                 const panel = FileManagerPanel.current;
                 // Keys typed into a dialog still reach VS Code keybindings (Delete, F5...)
-                if (panel && !panel.modal) {
+                if (panel && !(overPopups.has(id) ? panel.dialogOpen : panel.modal)) {
                     // A user action: a server that failed to connect may be tried again
                     remote.allowRetry();
                     await run(panel).catch(showError);
