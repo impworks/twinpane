@@ -123,6 +123,21 @@
         "category": "Twin Pane"
       },
       {
+        "command": "twinPane.openFolder",
+        "title": "Open Folder in VS Code",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.openFolderNewWindow",
+        "title": "Open Folder in New VS Code Window",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.openTerminal",
+        "title": "Open Terminal in Folder",
+        "category": "Twin Pane"
+      },
+      {
         "command": "twinPane.panelKey",
         "title": "Panel Key (handled by the file manager)",
         "category": "Twin Pane"
@@ -233,6 +248,24 @@
         "command": "twinPane.attributes",
         "key": "ctrl+a",
         "mac": "cmd+a",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.openFolder",
+        "key": "ctrl+enter",
+        "mac": "cmd+enter",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.openFolderNewWindow",
+        "key": "ctrl+shift+enter",
+        "mac": "cmd+shift+enter",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.openTerminal",
+        "key": "ctrl+shift+t",
+        "mac": "cmd+shift+t",
         "when": "twinPane.focused"
       },
       {
@@ -412,6 +445,18 @@
         },
         {
           "command": "twinPane.tasks",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.openFolder",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.openFolderNewWindow",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.openTerminal",
           "when": "false"
         },
         {

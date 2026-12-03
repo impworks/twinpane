@@ -272,6 +272,68 @@ describe('panel: messages and navigation', () => {
         });
     });
 
+    describe('open folder in VS Code / terminal (Ctrl+Enter, Ctrl+Shift+Enter, Ctrl+Shift+T)', () => {
+        let folders: { uri: vscode.Uri; options: any }[];
+        let terminals: string[];
+
+        beforeEach(async () => {
+            h = await PanelHarness.open(left(), right());
+            folders = [];
+            terminals = [];
+            // Never reload the test window or start a real shell
+            const exec = vscode.commands.executeCommand;
+            h.replace(vscode.commands, 'executeCommand', (id: string, ...args: any[]) => {
+                if (id === 'vscode.openFolder') {
+                    folders.push({ uri: args[0], options: args[1] });
+                    return Promise.resolve();
+                }
+                return exec(id, ...args);
+            });
+            h.replace(vscode.window, 'createTerminal', (o: vscode.TerminalOptions) => {
+                terminals.push(String(o.cwd));
+                return { show: () => undefined };
+            });
+        });
+
+        it('opens the folder under the cursor in this window', async () => {
+            await h!.select(0, 'zdir');
+            await h!.panel.openFolderInVsCode(false);
+            assert.strictEqual(folders.length, 1);
+            assert.ok(same(folders[0].uri, vscode.Uri.joinPath(left(), 'zdir')));
+            assert.strictEqual(folders[0].options.forceNewWindow, false);
+        });
+
+        it('opens the current folder for ".." in a new window', async () => {
+            await h!.select(1, '..');
+            await h!.panel.openFolderInVsCode(true);
+            assert.strictEqual(folders.length, 1);
+            assert.ok(same(folders[0].uri, right()));
+            assert.strictEqual(folders[0].options.forceNewWindow, true);
+        });
+
+        it('opens a terminal in the folder under the cursor, or the current one for ".."', async () => {
+            await h!.select(0, 'zdir');
+            await h!.panel.openTerminal();
+            await h!.select(1, '..');
+            await h!.panel.openTerminal();
+            assert.deepStrictEqual(
+                terminals.map(t => t.toLowerCase()),
+                [path.join(left().fsPath, 'zdir').toLowerCase(), right().fsPath.toLowerCase()],
+            );
+        });
+
+        it('does nothing for files and unknown names', async () => {
+            await h!.select(0, 'b.txt');
+            await h!.panel.openFolderInVsCode(false);
+            await h!.panel.openTerminal();
+            await h!.select(0, 'nope');
+            await h!.panel.openFolderInVsCode(true);
+            assert.deepStrictEqual(folders, []);
+            assert.deepStrictEqual(terminals, []);
+            assert.deepStrictEqual(h!.messages, []);
+        });
+    });
+
     describe('up', () => {
         it('"up" message goes to the parent folder', async () => {
             h = await PanelHarness.open(left(), right());

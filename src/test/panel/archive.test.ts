@@ -415,6 +415,20 @@ describe('panel: archives', () => {
             assert.deepStrictEqual(h.opened, []);
         });
 
+        it('Ctrl+Enter and Ctrl+Shift+T are refused inside archives', async () => {
+            let calls = 0;
+            h.replace(vscode.window, 'createTerminal', () => {
+                calls++;
+                return { show: () => undefined };
+            });
+            await h.select(0, 'dir');
+            await h.panel.openTerminal();
+            await h.select(0, '..');
+            await h.panel.openFolderInVsCode(false);
+            assert.strictEqual(calls, 0);
+            assert.strictEqual(h.messages.filter(m => m.kind === 'info' && /Only local folders/.test(m.text)).length, 2);
+        });
+
         it('links and attributes are refused inside archives', async () => {
             await h.select(0, 'a.txt');
             await assert.rejects(h.panel.link(), /Links can only be created on the local file system/);

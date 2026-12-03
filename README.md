@@ -40,6 +40,8 @@ Planned in upcoming releases:
 | Ctrl+A | Attributes and times of the selected items (local files only) |
 | Enter, double-click | Enter folder / open file with system default app |
 | Shift+Enter | Open folder in the system's file manager (File Explorer); on `..` the current folder |
+| Ctrl+Enter / Ctrl+Shift+Enter | Open folder in VS Code, in this / a new window; on `..` the current folder (local folders only) |
+| Ctrl+Shift+T | Open a new terminal in the folder under the cursor; on `..` the current folder (local folders only) |
 | Backspace | Go up |
 | Ctrl+Up, Ctrl+PageUp | Go up (out of an archive at its root); at the root of a drive, choose a source |
 | Ctrl+PageDown | Enter folder or archive |

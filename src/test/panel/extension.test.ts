@@ -34,6 +34,9 @@ const PANEL_COMMANDS = [
     'attributes',
     'viewBrief',
     'viewDetailed',
+    'openFolder',
+    'openFolderNewWindow',
+    'openTerminal',
 ];
 
 describe('extension', () => {

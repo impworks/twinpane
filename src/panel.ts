@@ -1409,15 +1409,51 @@ export class FileManagerPanel {
      * On ".." it opens the current folder, as in Far Manager.
      */
     private async openFolderExternal(pane: number, name: string): Promise<void> {
-        let uri: vscode.Uri | undefined;
-        if (name === '..') {
-            uri = this.paths[pane];
-        } else if (this.listings[pane].get(name)?.dir && !this.isBlocked(pane, name)) {
-            uri = vscode.Uri.joinPath(this.paths[pane], name);
-        }
+        const uri = this.folderAt(pane, name);
         // Folders inside archives or on remote sources have no place in the local file manager
         if (uri?.scheme === 'file') {
             await vscode.env.openExternal(uri);
+        }
+    }
+
+    /** The folder named `name` in a pane; ".." means the pane's current folder, as in Far Manager. */
+    private folderAt(pane: number, name: string | undefined): vscode.Uri | undefined {
+        if (name === '..') {
+            return this.paths[pane];
+        }
+        if (name && this.listings[pane].get(name)?.dir && !this.isBlocked(pane, name)) {
+            return vscode.Uri.joinPath(this.paths[pane], name);
+        }
+        return undefined;
+    }
+
+    /**
+     * The local folder under the cursor of the active pane, for Ctrl+Enter, Ctrl+Shift+Enter
+     * and Ctrl+Shift+T. Undefined for files; folders in archives or on servers are refused.
+     */
+    private cursorLocalFolder(action: string): vscode.Uri | undefined {
+        const pane = this.active;
+        const uri = this.folderAt(pane, this.ui.panes[pane]?.cursor);
+        if (uri && uri.scheme !== 'file') {
+            void vscode.window.showInformationMessage(`Only local folders can be ${action}.`);
+            return undefined;
+        }
+        return uri;
+    }
+
+    /** Ctrl+Enter / Ctrl+Shift+Enter: open the folder under the cursor as the VS Code workspace. */
+    async openFolderInVsCode(newWindow: boolean): Promise<void> {
+        const uri = this.cursorLocalFolder('opened in VS Code');
+        if (uri) {
+            await vscode.commands.executeCommand('vscode.openFolder', uri, { forceNewWindow: newWindow });
+        }
+    }
+
+    /** Ctrl+Shift+T: open a new terminal in the folder under the cursor. */
+    async openTerminal(): Promise<void> {
+        const uri = this.cursorLocalFolder('opened in a terminal');
+        if (uri) {
+            vscode.window.createTerminal({ cwd: uri.fsPath }).show();
         }
     }
 

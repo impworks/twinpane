@@ -83,6 +83,9 @@ export function activate(context: vscode.ExtensionContext): TwinPaneApi {
         'twinPane.refresh': p => p.refreshAll(),
         'twinPane.attributes': p => p.attributes(),
         'twinPane.tasks': async p => p.showTasks(),
+        'twinPane.openFolder': p => p.openFolderInVsCode(false),
+        'twinPane.openFolderNewWindow': p => p.openFolderInVsCode(true),
+        'twinPane.openTerminal': p => p.openTerminal(),
         'twinPane.viewBrief': async p => p.setView('brief'),
         'twinPane.viewDetailed': async p => p.setView('detailed'),
     };
