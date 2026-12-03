@@ -2,7 +2,7 @@
 
 Two-panel file manager inside Visual Studio Code.
 
-<img width="965" height="649" alt="image" src="https://github.com/user-attachments/assets/a60cca6d-d2cc-49a4-8985-99ef9e8e69e6" />
+<a href="https://raw.githubusercontent.com/impworks/twinpane/refs/heads/main/docs/screenshots/screen1.png" target="_blank"><img width="550" alt="main view" src="https://raw.githubusercontent.com/impworks/twinpane/refs/heads/main/docs/screenshots/screen1.png" /></a>
 
 Features:
 
