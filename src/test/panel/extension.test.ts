@@ -25,6 +25,7 @@ const PANEL_COMMANDS = [
     'mkdir',
     'delete',
     'deletePermanently',
+    'deleteFiltered',
     'sources',
     'sourcesLeft',
     'sourcesRight',

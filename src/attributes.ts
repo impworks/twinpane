@@ -61,6 +61,12 @@ export interface AttributeProvider {
      */
     hiddenNames(dir: string): Promise<Set<string> | undefined>;
     read(paths: string[]): Promise<ItemProps[]>;
+    /**
+     * Attributes of local items and everything inside them (links are not entered), by
+     * lower-case full path; empty if the platform has none. Items that cannot be read are
+     * missing.
+     */
+    readTree(paths: string[], token?: vscode.CancellationToken): Promise<Map<string, Partial<Record<AttrId, boolean>>>>;
     write(paths: string[], change: PropsChange, token?: vscode.CancellationToken): Promise<WriteResult>;
 }
 
@@ -165,6 +171,31 @@ class WindowsAttributes implements AttributeProvider {
             }
             return { path: r.path, dir: r.dir!, attrs, times: { creation: r.creation, access: r.access, write: r.write } };
         });
+    }
+
+    async readTree(paths: string[], token?: vscode.CancellationToken): Promise<Map<string, Partial<Record<AttrId, boolean>>>> {
+        const out = new Map<string, Partial<Record<AttrId, boolean>>>();
+        if (!paths.length) {
+            return out;
+        }
+        const roots = await runPowerShell<{ path: string; text: string }[]>(READ_TREE_SCRIPT, { paths }, token);
+        for (const root of roots) {
+            // One line per item: attributes, tab, path relative to the root (empty for the root)
+            for (const line of root.text.split('\n')) {
+                const tab = line.indexOf('\t');
+                if (tab < 0) {
+                    continue;
+                }
+                const bits = Number(line.slice(0, tab));
+                const rel = line.slice(tab + 1);
+                const attrs: Partial<Record<AttrId, boolean>> = {};
+                for (const [id, bit] of Object.entries(WIN_BITS) as [AttrId, number][]) {
+                    attrs[id] = (bits & bit) !== 0;
+                }
+                out.set((rel ? path.join(root.path, rel) : root.path).toLowerCase(), attrs);
+            }
+        }
+        return out;
     }
 
     async write(paths: string[], change: PropsChange, token?: vscode.CancellationToken): Promise<WriteResult> {
@@ -272,6 +303,34 @@ $result = foreach ($p in $req.paths) {
 Out-Result @($result)
 `;
 
+// Lines of text instead of JSON objects: ConvertTo-Json is slow for large trees
+const READ_TREE_SCRIPT = `
+$result = foreach ($root in $req.paths) {
+    $sb = [Text.StringBuilder]::new()
+    try {
+        $a = [int][IO.File]::GetAttributes($root)
+        $null = $sb.Append($a).Append("\`t").Append("\`n")
+        # Directory, but not a link or junction
+        if (($a -band 0x10) -and -not ($a -band 0x400)) {
+            $stack = [Collections.Generic.Stack[object]]::new()
+            $stack.Push(@([IO.DirectoryInfo]::new($root), ''))
+            while ($stack.Count) {
+                $top = $stack.Pop()
+                try { $children = $top[0].GetFileSystemInfos() } catch { continue }
+                foreach ($c in $children) {
+                    $rel = if ($top[1]) { $top[1] + '\\' + $c.Name } else { $c.Name }
+                    $ca = [int]$c.Attributes
+                    $null = $sb.Append($ca).Append("\`t").Append($rel).Append("\`n")
+                    if (($ca -band 0x10) -and -not ($ca -band 0x400)) { $stack.Push(@($c, $rel)) }
+                }
+            }
+        }
+    } catch {}
+    @{ path = $root; text = $sb.ToString() }
+}
+Out-Result @($result)
+`;
+
 // Attributes that SetAttributes accepts; compressed / encrypted need their own APIs
 const WRITE_SCRIPT = `
 $settable = 0x1 -bor 0x2 -bor 0x4 -bor 0x20 -bor 0x100 -bor 0x1000 -bor 0x2000
@@ -363,6 +422,10 @@ class PosixAttributes implements AttributeProvider {
                 }
             }),
         );
+    }
+
+    async readTree(): Promise<Map<string, Partial<Record<AttrId, boolean>>>> {
+        return new Map();
     }
 
     async write(paths: string[], change: PropsChange, token?: vscode.CancellationToken): Promise<WriteResult> {

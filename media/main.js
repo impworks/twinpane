@@ -808,6 +808,7 @@
             F2: ['Source R', 'sourcesRight'],
             F6: ['Link', 'link'],
             F7: ['Find', 'search'],
+            F8: ['Filter del', 'deleteFiltered'],
         },
     };
     const keyButtons = /** @type {HTMLButtonElement[]} */ ([...document.querySelectorAll('#keys button')]);
@@ -1549,10 +1550,11 @@
                     box.type = 'checkbox';
                     box.checked = f.value === true;
                     box.disabled = !!f.disabled;
-                    if (f.value === 'mixed') {
-                        // Items differ: cycles mixed -> on -> off -> mixed, mixed keeps each item as it is
-                        box.indeterminate = true;
-                        let state = 0;
+                    if (f.value === 'mixed' || f.tristate) {
+                        // Items differ (or "either" in a filter): cycles mixed -> on -> off -> mixed,
+                        // mixed keeps each item as it is
+                        box.indeterminate = f.value === 'mixed';
+                        let state = f.value === 'mixed' ? 0 : f.value === true ? 1 : 2;
                         box.addEventListener('click', () => {
                             state = (state + 1) % 3;
                             box.checked = state === 1;
@@ -1588,7 +1590,7 @@
                     break;
                 }
                 case 'group': {
-                    const group = el('fieldset', 'group' + (f.columns ? ' columns' : ''));
+                    const group = el('fieldset', 'group' + (f.columns ? ' columns' : f.inline ? ' inline' : ''));
                     if (f.columns) group.style.setProperty('--columns', String(f.columns));
                     group.append(el('legend', '', f.label));
                     buildFields(f.fields, group, d, afterShow);
@@ -1646,6 +1648,9 @@
                 }
                 case 'shortcuts':
                     buildShortcuts(f, parent, d, uid);
+                    break;
+                case 'filter':
+                    buildFilterField(f, parent, d, uid);
                     break;
                 case 'list': {
                     const wrap = el('div', 'field list-field');
@@ -1898,6 +1903,262 @@
             items()[sel].path = u.path;
             refresh();
             pathField.inp.focus();
+        });
+    }
+
+    /**
+     * Filter picker (see FilterField in src/panel.ts): a button with the chosen filters that
+     * opens their list. Each filter is unused, included (+) or excluded (-). The list is placed
+     * over the dialog (fixed), so the scrolling dialog does not cut it off. Like the dropdown of
+     * a list button, opening keeps the focus on the button and no item is current; Down / Up go
+     * to the first / last item. Keys in the list: Up / Down move, + or Insert include, - or
+     * Delete exclude, Space cycles, Enter / Escape close it. Its value is the JSON of
+     * { include, exclude }.
+     * @param {any} f @param {HTMLElement} parent @param {OpenDialog} d @param {string} uid
+     */
+    function buildFilterField(f, parent, d, uid) {
+        /** @type {{ id: string, name: string }[]} */
+        let filters = f.filters ?? [];
+        /** @type {Map<string, 'include' | 'exclude'>} */
+        const chosen = new Map();
+        /** Index of the item with the keyboard focus; -1 while the focus is on the button. */
+        let current = -1;
+
+        const wrap = el('div', 'field inline filter-field');
+        addLabel(wrap, uid, f.label);
+        const toggle = /** @type {HTMLButtonElement} */ (el('button', 'filter-toggle'));
+        toggle.type = 'button';
+        toggle.id = uid;
+        toggle.setAttribute('aria-haspopup', 'listbox');
+        toggle.setAttribute('aria-expanded', 'false');
+        const summary = el('span', 'summary');
+        toggle.append(summary, el('span', 'chevron', '▾'));
+        wrap.append(toggle);
+        parent.append(wrap);
+
+        const menu = el('div', 'filter-menu');
+        menu.setAttribute('role', 'listbox');
+        menu.hidden = true;
+        /** Set while the rows are replaced: removing the focused row is not leaving the list. */
+        let rendering = false;
+
+        function renderSummary() {
+            const parts = filters
+                .filter(x => chosen.has(x.id))
+                .map(x => (chosen.get(x.id) === 'include' ? '+' : '−') + x.name);
+            summary.textContent = parts.length ? parts.join(', ') : 'None';
+            summary.classList.toggle('muted', !parts.length);
+            toggle.title = parts.length ? parts.join('\n') : 'No filter: all items';
+        }
+
+        /** @param {string} id @param {'include' | 'exclude' | undefined} state */
+        function set(id, state) {
+            if (state) chosen.set(id, state);
+            else chosen.delete(id);
+            toggle.classList.remove('invalid');
+            renderSummary();
+            renderMenu();
+        }
+
+        /** Chooses `how`, or clears it if it is chosen. @param {string} id @param {'include' | 'exclude'} how */
+        const flip = (id, how) => set(id, chosen.get(id) === how ? undefined : how);
+
+        /** Unused -> included -> excluded -> unused. @param {string} id */
+        function cycle(id) {
+            const now = chosen.get(id);
+            set(id, !now ? 'include' : now === 'include' ? 'exclude' : undefined);
+        }
+
+        function renderMenu() {
+            const focused = menu.contains(document.activeElement);
+            const rows = filters.map((x, i) => {
+                const state = chosen.get(x.id);
+                const row = el('div', 'filter-item' + (i === current ? ' current' : '') + (state ? ` ${state}` : ''));
+                row.setAttribute('role', 'option');
+                row.setAttribute('aria-selected', String(!!state));
+                row.tabIndex = -1;
+                /** @param {'include' | 'exclude'} how @param {string} sign @param {string} title */
+                const button = (how, sign, title) => {
+                    const b = /** @type {HTMLButtonElement} */ (el('button', `mark ${how}` + (state === how ? ' on' : ''), sign));
+                    b.type = 'button';
+                    b.tabIndex = -1;
+                    b.title = title;
+                    b.setAttribute('aria-pressed', String(state === how));
+                    b.addEventListener('click', e => {
+                        e.stopPropagation();
+                        flip(x.id, how);
+                    });
+                    return b;
+                };
+                const name = el('span', 'name', x.name);
+                name.title = x.name;
+                row.append(button('include', '+', 'Include'), button('exclude', '−', 'Exclude'), name);
+                row.addEventListener('click', () => cycle(x.id));
+                // The mouse keeps the focus where it is (on the button: no item becomes current);
+                // with the focus in the list, the clicked item becomes current
+                row.addEventListener('mousedown', e => {
+                    e.preventDefault();
+                    if (menu.contains(document.activeElement)) {
+                        current = i;
+                        markCurrent();
+                        focusRow();
+                    }
+                });
+                return row;
+            });
+            if (!rows.length) rows.push(el('div', 'filter-empty muted', 'No filters yet.'));
+            const edit = /** @type {HTMLButtonElement} */ (el('button', 'filter-edit', 'Edit filters...'));
+            edit.type = 'button';
+            edit.tabIndex = -1;
+            edit.title = 'Open the settings on the Filters tab';
+            edit.addEventListener('mousedown', e => e.preventDefault());
+            edit.addEventListener('click', () => {
+                show(false);
+                toggle.focus();
+                d.onAction?.(f.id, 'edit');
+            });
+            rendering = true;
+            try {
+                menu.replaceChildren(...rows, el('div', 'separator'), edit);
+            } finally {
+                rendering = false;
+            }
+            if (focused) focusRow();
+        }
+
+        function markCurrent() {
+            menu.querySelectorAll('.filter-item').forEach((row, i) => row.classList.toggle('current', i === current));
+        }
+
+        /** Focuses the current item, or the button if there is none. */
+        function focusRow() {
+            const row = /** @type {HTMLElement | null} */ (menu.querySelector('.filter-item.current'));
+            if (row) {
+                row.focus();
+                row.scrollIntoView({ block: 'nearest' });
+            } else {
+                toggle.focus();
+            }
+        }
+
+        /** Below the button, or above it if there is no room. */
+        function place() {
+            const r = toggle.getBoundingClientRect();
+            menu.style.minWidth = Math.max(r.width, 240) + 'px';
+            menu.style.left = Math.max(4, Math.min(r.left, window.innerWidth - menu.offsetWidth - 4)) + 'px';
+            const below = window.innerHeight - r.bottom - 8;
+            const above = r.top - 8;
+            const room = below >= Math.min(menu.scrollHeight, 240) || below >= above ? below : above;
+            menu.style.maxHeight = Math.max(80, room) + 'px';
+            menu.style.top = (room === below ? r.bottom + 2 : r.top - 2 - Math.min(menu.scrollHeight, room)) + 'px';
+        }
+
+        /** @param {boolean} open */
+        function show(open) {
+            if (open === !menu.hidden) return;
+            if (open) {
+                current = -1;
+                renderMenu();
+                modalEl.append(menu);
+                menu.hidden = false;
+                place();
+            } else {
+                menu.hidden = true;
+                menu.remove();
+            }
+            toggle.setAttribute('aria-expanded', String(open));
+        }
+
+        /** Makes an item current (wrapping around) and focuses it. @param {number} i */
+        function moveTo(i) {
+            const n = filters.length;
+            current = n ? ((i % n) + n) % n : -1;
+            markCurrent();
+            focusRow();
+        }
+
+        toggle.addEventListener('click', () => show(menu.hidden));
+        toggle.addEventListener('keydown', e => {
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault();
+                show(true);
+                moveTo(e.key === 'ArrowDown' ? 0 : filters.length - 1);
+            } else if (e.key === 'Escape' && !menu.hidden) {
+                // Closes the list only, not the dialog
+                e.preventDefault();
+                e.stopPropagation();
+                show(false);
+            }
+        });
+        menu.addEventListener('keydown', e => {
+            const x = filters[current];
+            switch (e.key) {
+                case 'ArrowDown':
+                case 'ArrowUp':
+                    moveTo(current + (e.key === 'ArrowDown' ? 1 : -1));
+                    break;
+                case 'Home':
+                case 'End':
+                    moveTo(e.key === 'Home' ? 0 : filters.length - 1);
+                    break;
+                case '+':
+                case 'Insert':
+                    if (x) flip(x.id, 'include');
+                    break;
+                case '-':
+                case 'Delete':
+                    if (x) flip(x.id, 'exclude');
+                    break;
+                case ' ':
+                    if (x) cycle(x.id);
+                    break;
+                case 'Enter':
+                case 'Escape':
+                case 'Tab':
+                    // Closes the list only, not the dialog
+                    show(false);
+                    toggle.focus();
+                    break;
+                default:
+                    return;
+            }
+            e.preventDefault();
+            e.stopPropagation();
+        });
+        // Closes when the focus leaves the button and the list (Tab, a click elsewhere)
+        /** @param {FocusEvent} e */
+        const leave = e => {
+            const next = /** @type {Node | null} */ (e.relatedTarget);
+            if (!rendering && !menu.contains(next) && next !== toggle) show(false);
+        };
+        menu.addEventListener('focusout', leave);
+        toggle.addEventListener('focusout', leave);
+        d.box.addEventListener('scroll', () => show(false));
+
+        renderSummary();
+
+        d.values.set(f.id, () =>
+            JSON.stringify({
+                include: filters.filter(x => chosen.get(x.id) === 'include').map(x => x.id),
+                exclude: filters.filter(x => chosen.get(x.id) === 'exclude').map(x => x.id),
+            }),
+        );
+        if (f.required) {
+            d.validators.push(() => {
+                if (filters.some(x => chosen.has(x.id))) return true;
+                revealInTabs(wrap);
+                toggle.classList.add('invalid');
+                toggle.focus();
+                return false;
+            });
+        }
+        // The filters were edited ("Edit filters..."): the choice of those that still exist stays
+        d.updaters.set(f.id, (/** @type {{ filters?: any[] }} */ u) => {
+            if (!Array.isArray(u.filters)) return;
+            filters = u.filters;
+            for (const id of [...chosen.keys()]) if (!filters.some(x => x.id === id)) chosen.delete(id);
+            renderSummary();
+            if (!menu.hidden) renderMenu();
         });
     }
 
