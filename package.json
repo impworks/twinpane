@@ -73,6 +73,16 @@
         "category": "Twin Pane"
       },
       {
+        "command": "twinPane.sourcesLeft",
+        "title": "Choose Source (Left Pane)",
+        "category": "Twin Pane"
+      },
+      {
+        "command": "twinPane.sourcesRight",
+        "title": "Choose Source (Right Pane)",
+        "category": "Twin Pane"
+      },
+      {
         "command": "twinPane.search",
         "title": "Find Files",
         "category": "Twin Pane"
@@ -200,8 +210,13 @@
         "when": "twinPane.focused"
       },
       {
-        "command": "twinPane.sources",
+        "command": "twinPane.sourcesLeft",
         "key": "alt+f1",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.sourcesRight",
+        "key": "alt+f2",
         "when": "twinPane.focused"
       },
       {
@@ -405,6 +420,14 @@
         },
         {
           "command": "twinPane.sources",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.sourcesLeft",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.sourcesRight",
           "when": "false"
         },
         {

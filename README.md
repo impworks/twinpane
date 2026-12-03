@@ -58,7 +58,8 @@ Planned in upcoming releases:
 | F7 | Create folder (nested with `/`) |
 | F8, Del | Delete to Recycle Bin |
 | Shift+F8, Shift+Del | Delete permanently |
-| Alt+F1, click on path | Choose source (drives, home, workspace folders) |
+| Alt+F1 / Alt+F2 | Choose source (drives, home, workspace folders) for the left / right pane; replaces the list open on the other pane |
+| Click on path | Choose source for that pane |
 | Alt+F7 | Find files (mask, text, case, location) |
 | Ctrl+R | Refresh |
 | F9 | Settings (view options, folder shortcuts, status of the 7z and rar executables, server connections) |

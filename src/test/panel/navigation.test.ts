@@ -427,6 +427,36 @@ describe('panel: messages and navigation', () => {
             }
         });
 
+        it('Alt+F1 / Alt+F2 open it on the left / right pane, whichever pane is active', async () => {
+            h = await PanelHarness.open(left(), right());
+            await h.select(1, undefined);
+            let mark = h.mark();
+            await vscode.commands.executeCommand('twinPane.sourcesLeft');
+            assert.deepStrictEqual(h.since(mark, 'showSources').map(m => m.pane), [0]);
+            await h.select(0, undefined);
+            mark = h.mark();
+            await vscode.commands.executeCommand('twinPane.sourcesRight');
+            assert.deepStrictEqual(h.since(mark, 'showSources').map(m => m.pane), [1]);
+        });
+
+        it('Alt+F1 / Alt+F2 work over an open popup, but not over a dialog', async () => {
+            h = await PanelHarness.open(left(), right());
+            // The source list of the left pane is open
+            await h.send({ type: 'modal', open: true, dialog: false });
+            assert.strictEqual(h.panel.modal, true);
+            let mark = h.mark();
+            await vscode.commands.executeCommand('twinPane.sourcesRight');
+            assert.deepStrictEqual(h.since(mark, 'showSources').map(m => m.pane), [1]);
+            // Other commands are still ignored
+            mark = h.mark();
+            await vscode.commands.executeCommand('twinPane.sources');
+            assert.deepStrictEqual(h.since(mark, 'showSources'), []);
+            // A dialog of the webview
+            await h.send({ type: 'modal', open: true, dialog: true });
+            await vscode.commands.executeCommand('twinPane.sourcesLeft');
+            assert.deepStrictEqual(h.since(mark, 'showSources'), []);
+        });
+
         it('includes the built-in drive and places groups', async () => {
             h = await PanelHarness.open(left(), right());
             const mark = h.mark();

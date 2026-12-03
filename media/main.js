@@ -85,15 +85,19 @@
     const popupEl = /** @type {HTMLElement} */ (document.getElementById('popup'));
 
     let modalSent = false;
+    let dialogSent = false;
     /**
      * Tells the host whether a dialog or popup is open. Keys typed there still reach VS Code
-     * keybindings (Delete, F5...), which the host ignores while this is set.
+     * keybindings (Delete, F5...), which the host ignores while this is set. Over a popup
+     * (not a dialog) the host still takes Alt+F1 / Alt+F2, which replace the popup.
      */
     function syncModal() {
         const open = !!(dialog || popup || tasksPopup);
-        if (open !== modalSent) {
+        const inDialog = !!dialog;
+        if (open !== modalSent || inDialog !== dialogSent) {
             modalSent = open;
-            vscode.postMessage({ type: 'modal', open });
+            dialogSent = inDialog;
+            vscode.postMessage({ type: 'modal', open, dialog: inDialog });
         }
     }
 
@@ -800,7 +804,8 @@
             F8: ['Purge', 'deletePermanently'],
         },
         alt: {
-            F1: ['Source', 'sources'],
+            F1: ['Source L', 'sourcesLeft'],
+            F2: ['Source R', 'sourcesRight'],
             F6: ['Link', 'link'],
             F7: ['Find', 'search'],
         },
@@ -845,7 +850,7 @@
     updateKeyBar(null);
 
     // ------------------------------------------------------------------ popups
-    // The source list (Alt+F1) and the menu of a folder shortcut with several folders.
+    // The source list (Alt+F1 / Alt+F2) and the menu of a folder shortcut with several folders.
 
     /**
      * @typedef {{ label: string, group?: string, description?: string, title?: string, separator?: boolean }} PopupItem

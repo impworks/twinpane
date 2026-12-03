@@ -160,6 +160,21 @@ describe('panel: webview script (live)', function () {
         assert.strictEqual(h.posted.length, before);
     });
 
+    it('Alt+F2 over the source list of the left pane moves it to the right pane', async () => {
+        await nextState(0);
+        let mark = h.inbound.length;
+        await vscode.commands.executeCommand('twinPane.sourcesLeft');
+        await until(() => h.inbound.slice(mark).find(m => m.type === 'modal' && m.open && !m.dialog), 'popup open', 15000);
+        await until(() => h.panel.modal, 'host modal');
+        mark = h.inbound.length;
+        await vscode.commands.executeCommand('twinPane.sourcesRight');
+        // The popup moves to the right pane, which becomes active
+        const state = await until(() => h.inbound.slice(mark).find(m => m.type === 'state' && m.state.active === 1), 'right pane active', 15000);
+        assert.ok(state);
+        assert.strictEqual(h.panel.modal, true);
+        assert.strictEqual(h.panel.dialogOpen, false);
+    });
+
     it('sending "ready" again resets the modal state', async () => {
         await nextState(0);
         await vscode.commands.executeCommand('twinPane.sources');

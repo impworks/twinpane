@@ -26,6 +26,8 @@ const PANEL_COMMANDS = [
     'delete',
     'deletePermanently',
     'sources',
+    'sourcesLeft',
+    'sourcesRight',
     'search',
     'enterArchive',
     'createArchive',
@@ -159,10 +161,11 @@ describe('extension', () => {
             assert.deepStrictEqual(h.names(1), ['new.txt']);
         });
 
-        it('are ignored while the webview reports a modal dialog or popup', async () => {
+        it('are ignored while the webview reports a modal dialog', async () => {
             h = await PanelHarness.open(left(), right());
             await h.select(0, 'a.txt');
-            await h.send({ type: 'modal', open: true });
+            // Over a popup (dialog: false) Alt+F1 / Alt+F2 still work, see navigation.test.ts
+            await h.send({ type: 'modal', open: true, dialog: true });
             assert.strictEqual(h.panel.modal, true);
             const mark = h.mark();
             for (const id of PANEL_COMMANDS) {

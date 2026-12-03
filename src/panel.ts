@@ -439,7 +439,7 @@ type Inbound =
     | { type: 'state'; state: UiState }
     | { type: 'viewState'; panes: PaneView[] }
     | { type: 'focus'; focused: boolean }
-    | { type: 'modal'; open: boolean }
+    | { type: 'modal'; open: boolean; dialog?: boolean }
     | { type: 'activate'; pane: number; name: string }
     | { type: 'openExternal'; pane: number; name: string }
     | { type: 'up'; pane: number }
@@ -504,6 +504,8 @@ export class FileManagerPanel {
     private readonly resourceRoots: vscode.Uri[];
     /** A dialog or popup is open in the webview (including ones the webview opened itself). */
     private webviewModal = false;
+    /** The webview's modal state is a dialog, not only a popup (sources, shortcuts, tasks). */
+    private webviewDialog = false;
     private dialogSeq = 0;
     private readonly dialogs = new Map<number, (r: DialogResult | undefined) => void>();
     private readonly dialogActions = new Map<number, DialogActionHandler>();
@@ -598,6 +600,11 @@ export class FileManagerPanel {
     /** True while a dialog is open; keybinding commands are ignored then. */
     get modal(): boolean {
         return this.webviewModal || this.dialogs.size > 0;
+    }
+
+    /** True while a dialog (not only a popup) is open; Alt+F1 / Alt+F2 still work over popups. */
+    get dialogOpen(): boolean {
+        return (this.webviewModal && this.webviewDialog) || this.dialogs.size > 0;
     }
 
     // ------------------------------------------------------------------ state
@@ -1107,6 +1114,7 @@ export class FileManagerPanel {
                 // Also sent again if the webview was reloaded
                 this.cancelDialogs();
                 this.webviewModal = false;
+                this.webviewDialog = false;
                 this.postConfig();
                 this.post({ type: 'viewState', panes: this.services.context.globalState.get<PaneView[]>(VIEWS_KEY) });
                 await this.loadIcons();
@@ -1126,6 +1134,7 @@ export class FileManagerPanel {
                 break;
             case 'modal':
                 this.webviewModal = m.open;
+                this.webviewDialog = m.open && !!m.dialog;
                 break;
             case 'focus':
                 this.focused = m.focused;
@@ -1904,9 +1913,11 @@ export class FileManagerPanel {
         }
     }
 
-    /** Alt+F1 */
-    async showSources(): Promise<void> {
-        const pane = this.active;
+    /**
+     * The source list of a pane: Alt+F1 the left one, Alt+F2 the right one; the active one for
+     * a click on the path and Ctrl+Up at a root. Replaces a source list open on the other pane.
+     */
+    async showSources(pane = this.active): Promise<void> {
         const groups = await this.services.sources.getGroups();
         this.sourceItems = groups.flatMap(g => g.items);
         const items = groups.flatMap(g =>
