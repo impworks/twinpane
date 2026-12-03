@@ -75,6 +75,7 @@ export function activate(context: vscode.ExtensionContext): TwinPaneApi {
         'twinPane.mkdir': p => p.mkdir(),
         'twinPane.delete': p => p.delete(false),
         'twinPane.deletePermanently': p => p.delete(true),
+        'twinPane.deleteFiltered': p => p.deleteFiltered(),
         'twinPane.sources': p => p.showSources(),
         'twinPane.sourcesLeft': p => p.showSources(0),
         'twinPane.sourcesRight': p => p.showSources(1),

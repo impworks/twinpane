@@ -68,6 +68,11 @@
         "category": "Twin Pane"
       },
       {
+        "command": "twinPane.deleteFiltered",
+        "title": "Delete by Filter",
+        "category": "Twin Pane"
+      },
+      {
         "command": "twinPane.sources",
         "title": "Choose Source",
         "category": "Twin Pane"
@@ -207,6 +212,11 @@
       {
         "command": "twinPane.deletePermanently",
         "key": "shift+f8",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.deleteFiltered",
+        "key": "alt+f8",
         "when": "twinPane.focused"
       },
       {
@@ -416,6 +426,10 @@
         },
         {
           "command": "twinPane.deletePermanently",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.deleteFiltered",
           "when": "false"
         },
         {

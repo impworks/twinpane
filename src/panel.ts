@@ -13,6 +13,10 @@ import {
     createDirectoryAny,
     createLinks,
     deleteItems,
+    deletePlanned,
+    FilteredPlan,
+    planFiltered,
+    plannedDeletions,
     LINK_TYPE_LABELS,
     LINK_TYPES,
     LinkType,
@@ -77,6 +81,18 @@ import {
 } from './remote/connections';
 import { remoteId } from './remote/uri';
 import { StubSpec, Task, TaskManager, TaskSpec } from './tasks';
+import {
+    DATE_KIND_LABELS,
+    FileFilter,
+    filterNameProblem,
+    filtersFromStored,
+    filtersToStored,
+    ItemMatcher,
+    newFilterId,
+    parseSelection,
+    sizeText,
+    sortFilters,
+} from './filters';
 
 export interface Services {
     context: vscode.ExtensionContext;
@@ -176,6 +192,8 @@ type DialogField =
           label: string;
           /** "mixed": indeterminate, e.g. items differ; it can be cycled back and is returned as "mixed". */
           value?: boolean | 'mixed';
+          /** Cycles through "mixed" whatever the initial value is (e.g. "any" in the filter conditions). */
+          tristate?: boolean;
           disabled?: boolean;
           title?: string;
           when?: Condition[];
@@ -185,7 +203,14 @@ type DialogField =
       }
     | { kind: 'message'; text: string; muted?: boolean; mono?: boolean; error?: boolean }
     | { kind: 'info'; rows: [string, string][] }
-    | { kind: 'group'; label: string; fields: DialogField[]; columns?: number }
+    | {
+          kind: 'group';
+          label: string;
+          fields: DialogField[];
+          columns?: number;
+          /** The fields on one line, close together (e.g. a few checkboxes). */
+          inline?: boolean;
+      }
     /** Fields side by side, labels above the inputs; `widths` are relative (e.g. [3, 1]). */
     | { kind: 'row'; fields: DialogField[]; widths?: number[] }
     | {
@@ -196,7 +221,30 @@ type DialogField =
       }
     | StatusField
     | ShortcutsField
-    | ListField;
+    | ListField
+    | FilterField;
+
+/**
+ * The filter picker of an operation: a button that opens the list of filters, each of which
+ * can be included (+) or excluded (-), and a summary of the choice. Its value is the JSON of
+ * a FilterSelection. "Edit filters..." is reported as action "edit"; the host answers with a
+ * FilterUpdate.
+ */
+interface FilterField {
+    kind: 'filter';
+    id: string;
+    label: string;
+    filters: { id: string; name: string }[];
+    /** The choice is required, e.g. to delete by filter. */
+    required?: boolean;
+}
+
+/** The filters of an open filter picker after they were edited; the choice of the others stays. */
+interface FilterUpdate {
+    kind: 'filter';
+    id: string;
+    filters: FilterField['filters'];
+}
 
 /**
  * Editor of the folder shortcuts: slot buttons, the folders of the selected slot (add,
@@ -272,7 +320,7 @@ interface FooterUpdate {
  * Updates a field of an open dialog: a status or list field is replaced, a shortcuts field
  * takes a path, the footer gets a result line.
  */
-type DialogUpdate = StatusField | ListField | ShortcutsUpdate | FooterUpdate;
+type DialogUpdate = StatusField | ListField | ShortcutsUpdate | FooterUpdate | FilterUpdate;
 
 /**
  * Runs an action of a field (status / list field button, "Browse..." of a text or shortcuts
@@ -333,7 +381,8 @@ const CONFLICT_OPTIONS: { value: ConflictStrategy; label: string }[] = [
 
 const NOT_IMPLEMENTED = 'Not implemented yet';
 
-const FILTER_FIELD: DialogField = {
+/** Operations without filter support yet (links, search). */
+const FILTER_PLACEHOLDER: DialogField = {
     kind: 'checkbox',
     id: 'filter',
     label: 'Use filter',
@@ -471,6 +520,7 @@ const PATHS_KEY = 'twinPane.paths';
 const NO_CONNECTING = JSON.stringify([null, null]);
 const VIEWS_KEY = 'twinPane.views';
 const SHORTCUTS_KEY = 'twinPane.folderShortcuts';
+const FILTERS_KEY = 'twinPane.filters';
 const FOCUS_CONTEXT = 'twinPane.focused';
 
 /**
@@ -491,6 +541,8 @@ export class FileManagerPanel {
     private sourceItems: SourceItem[] = [];
     /** Folder shortcuts; kept here because globalState writes are queued (see saveState). */
     private shortcuts: ShortcutSlots;
+    /** Filters for mass operations; kept here because globalState writes are queued (see saveState). */
+    private filters: FileFilter[];
     /** The folders of the shortcut menu shown last, see pickShortcut. */
     private shortcutMenu: { slot: number; items: FolderShortcut[] } | undefined;
     private focused = false;
@@ -556,6 +608,7 @@ export class FileManagerPanel {
         this.ready = new Promise(resolve => (this.markReady = resolve));
         this.paths = this.initialPaths();
         this.shortcuts = fromStored(services.context.globalState.get(SHORTCUTS_KEY));
+        this.filters = filtersFromStored(services.context.globalState.get(FILTERS_KEY));
         panel.webview.html = this.html();
         this.disposables.push(
             panel.webview.onDidReceiveMessage((m: Inbound) => this.onMessage(m).catch(showError)),
@@ -1568,6 +1621,7 @@ export class FileManagerPanel {
         let exists = true;
         let strategy: ConflictStrategy;
         let targets: { file: vscode.Uri; settings: ArchiveWriteSettings }[] = [];
+        let filter: ItemMatcher | undefined;
 
         if (dstArchive) {
             // Into the archive shown in the other pane
@@ -1594,15 +1648,16 @@ export class FileManagerPanel {
                         label: 'Options',
                         fields: [
                             { kind: 'select', id: 'conflict', label: 'Already existing files', value: 'ask', options: CONFLICT_OPTIONS },
-                            FILTER_FIELD,
+                            this.filterField(),
                         ],
                     },
                 ],
                 buttons: [{ id: 'ok', label: kind === 'copy' ? 'Add' : 'Move', primary: true }, CANCEL],
-            });
+            }, this.filterActions);
             if (!r) {
                 return;
             }
+            filter = this.matcherFrom(r.values.filter);
             const settings = this.archiveSettings(info.format, r.values);
             if (info.encrypted && settings.password && info.password === undefined) {
                 // Spares the separate password prompt if it is the archive's password
@@ -1621,16 +1676,17 @@ export class FileManagerPanel {
                         label: 'Options',
                         fields: [
                             { kind: 'select', id: 'conflict', label: 'Already existing files', value: 'ask', options: CONFLICT_OPTIONS },
-                            FILTER_FIELD,
+                            this.filterField(),
                         ],
                     },
                 ],
                 buttons: [{ id: 'ok', label: verb, primary: true }, CANCEL],
-            });
+            }, this.filterActions);
             const input = String(r?.values.target ?? '').trim();
             if (!r || !input) {
                 return;
             }
+            filter = this.matcherFrom(r.values.filter);
             strategy = (r.values.conflict as ConflictStrategy) || 'ask';
             ({ target, intoDir, exists } = await this.resolveTarget(input, src, names.length));
         }
@@ -1640,7 +1696,7 @@ export class FileManagerPanel {
         const destArchive = parseArchiveUri(target)?.file;
         const was = [this.paths[0], this.paths[1]];
         try {
-            await this.runTask(
+            const result = await this.runTask(
                 {
                     title: this.taskTitle(verb, names),
                     // Archives that are rewritten are blocked as files
@@ -1660,7 +1716,7 @@ export class FileManagerPanel {
                                 sources,
                                 target,
                                 intoDir,
-                                { strategy, ask: this.askConflict, archives },
+                                { strategy, ask: this.askConflict, archives, filter },
                                 task,
                                 task.token,
                             );
@@ -1668,6 +1724,7 @@ export class FileManagerPanel {
                         { targets, progress: task },
                     ),
             );
+            this.reportNoMatch(result.matched);
         } finally {
             await this.refreshAfterTransfer(src, names, target, intoDir, was);
         }
@@ -1743,7 +1800,7 @@ export class FileManagerPanel {
                                 label: LINK_TYPE_LABELS[t],
                             })),
                         },
-                        FILTER_FIELD,
+                        FILTER_PLACEHOLDER,
                     ],
                 },
             ],
@@ -1914,6 +1971,133 @@ export class FileManagerPanel {
     }
 
     /**
+     * Alt+F8: deletes the files that match the chosen filters in the selected items (or in all
+     * items of the folder when nothing is selected and the cursor is on ".."), and the folders
+     * that are empty afterwards. The number of items is confirmed before anything is deleted.
+     */
+    async deleteFiltered(): Promise<void> {
+        const pane = this.active;
+        const folder = this.paths[pane];
+        let names = this.targetNames(pane);
+        let what = this.describe(names);
+        if (!names.length) {
+            if (this.ui.panes[pane]?.cursor !== '..') {
+                return;
+            }
+            // Hidden items count only if they are shown
+            const showHidden = readViewSettings().showHidden;
+            names = [...this.listings[pane].values()]
+                .filter(e => (showHidden || !e.hidden) && !this.isBlocked(pane, e.name))
+                .map(e => e.name);
+            if (!names.length) {
+                return;
+            }
+            what = 'all items of the folder';
+        }
+        const inArchive = isArchiveUri(folder);
+        const canTrash = folder.scheme === 'file';
+        const r = await this.dialog(
+            {
+                title: 'Delete by filter',
+                fields: [
+                    { kind: 'message', text: `Delete what matches the filter in ${what}.` },
+                    { kind: 'message', text: u.displayPath(folder), muted: true, mono: true },
+                    this.filterField(true),
+                    ...(canTrash
+                        ? [{ kind: 'checkbox' as const, id: 'trash', label: 'Move to Recycle Bin / Trash', value: true }]
+                        : []),
+                    {
+                        kind: 'message',
+                        muted: true,
+                        text:
+                            'Matching files are deleted, and folders once nothing is left in them. The number of items ' +
+                            'is shown for confirmation before anything is deleted.',
+                    },
+                ],
+                buttons: [{ id: 'ok', label: 'Find items...', primary: true }, CANCEL],
+            },
+            this.filterActions,
+        );
+        if (!r) {
+            return;
+        }
+        const filter = this.matcherFrom(r.values.filter);
+        if (!filter) {
+            throw new Error('Choose at least one filter.');
+        }
+        const useTrash = canTrash && r.values.trash !== false;
+        const uris = names.map(n => vscode.Uri.joinPath(folder, n));
+        const archives = this.services.archives;
+        const archive = parseArchiveUri(folder)?.file;
+        try {
+            await this.runTask(
+                { title: `Delete by filter in ${u.basename(folder) || u.displayPath(folder)}`, locks: archive ? [...uris, archive] : uris },
+                async task => {
+                    task.total(undefined, 'items');
+                    task.report({ message: 'Scanning...' });
+                    const plans = await planFiltered(uris, filter, task.token);
+                    if (!(await this.confirmFilteredDelete(plans, folder, useTrash, inArchive))) {
+                        return;
+                    }
+                    task.check();
+                    await this.archiveBatch(!!archive, task, () => deletePlanned(plans, useTrash, task, task.token, archives), {
+                        progress: task,
+                    });
+                },
+            );
+        } finally {
+            await this.refreshAfter(pane, folder, { clearSelection: true });
+            await this.refresh(1 - pane);
+        }
+    }
+
+    /** The items found by "Delete by filter"; true: delete them. */
+    private async confirmFilteredDelete(plans: FilteredPlan[], folder: vscode.Uri, useTrash: boolean, inArchive: boolean): Promise<boolean> {
+        const n = plannedDeletions(plans);
+        if (!n.files && !n.dirs) {
+            this.reportNoMatch(false);
+            return false;
+        }
+        const plural = (k: number, word: string) => `${k} ${word}${k === 1 ? '' : 's'}`;
+        const parts = [];
+        if (n.files) {
+            parts.push(`${plural(n.files, 'file')} (${formatBytes(n.bytes)})`);
+        }
+        if (n.dirs) {
+            parts.push(plural(n.dirs, 'folder'));
+        }
+        // Paths relative to the folder of the pane
+        const base = u.displayPath(folder).replace(/[\\/]+$/, '');
+        const shown = [...plans.flatMap(p => p.files), ...plans.flatMap(p => p.dirs.filter(d => d.complete))]
+            .slice(0, 8)
+            .map(i => {
+                const full = u.displayPath(i.uri);
+                return full.startsWith(base) ? full.slice(base.length).replace(/^[\\/]/, '') : full;
+            });
+        const total = n.files + n.dirs;
+        const r = await this.dialog({
+            title: useTrash ? 'Move to Recycle Bin' : inArchive ? 'Delete from archive' : 'Delete permanently',
+            fields: [
+                { kind: 'message', text: `Delete ${parts.join(' and ')}?` },
+                {
+                    kind: 'message',
+                    text: shown.join('\n') + (total > shown.length ? `\n... and ${total - shown.length} more` : ''),
+                    mono: true,
+                    muted: true,
+                },
+                {
+                    kind: 'message',
+                    text: useTrash ? 'Items will be moved to the Recycle Bin / Trash.' : 'This cannot be undone.',
+                    muted: true,
+                },
+            ],
+            buttons: [{ id: 'ok', label: useTrash ? 'Move to Trash' : 'Delete', primary: true, danger: !useTrash }, CANCEL],
+        });
+        return !!r;
+    }
+
+
+    /**
      * The source list of a pane: Alt+F1 the left one, Alt+F2 the right one; the active one for
      * a click on the path and Ctrl+Up at a root. Replaces a source list open on the other pane.
      */
@@ -1965,7 +2149,7 @@ export class FileManagerPanel {
                                 { value: 'selected', label: 'Selected files only' },
                             ],
                         },
-                        FILTER_FIELD,
+                        FILTER_PLACEHOLDER,
                     ],
                 },
             ],
@@ -2077,12 +2261,12 @@ export class FileManagerPanel {
                     label: 'Options',
                     fields: [
                         ...this.archiveOptionFields(formats, { compression: 'normal', encryption: 'none' }, true),
-                        FILTER_FIELD,
+                        this.filterField(),
                     ],
                 },
             ],
             buttons: [{ id: 'ok', label: 'Create', primary: true }, CANCEL],
-        });
+        }, this.filterActions);
         const input = String(r?.values.name ?? '').trim();
         if (!r || !input) {
             return;
@@ -2092,6 +2276,7 @@ export class FileManagerPanel {
             throw new Error(readOnlyMessage(chosen));
         }
         const settings = this.archiveSettings(chosen, r.values);
+        const filter = this.matcherFrom(r.values.filter);
         const file = u.parseUserPath(input, base);
         if (file.scheme !== 'file') {
             throw new Error('Archives can only be created on the local file system.');
@@ -2133,7 +2318,7 @@ export class FileManagerPanel {
         const sources = names.map(n => vscode.Uri.joinPath(here, n));
         const was = [this.paths[0], this.paths[1]];
         try {
-            await this.runTask(
+            const result = await this.runTask(
                 {
                     title: `${existing ? 'Add to' : 'Create'} ${u.basename(file)}`,
                     locks: inArchive ? [...sources, inArchive.file] : sources,
@@ -2149,13 +2334,14 @@ export class FileManagerPanel {
                                 sources,
                                 archiveUri(file),
                                 true,
-                                { strategy, ask: this.askConflict, archives },
+                                { strategy, ask: this.askConflict, archives, filter },
                                 task,
                                 task.token,
                             ),
                         { targets: [{ file, settings }], progress: task },
                     ),
             );
+            this.reportNoMatch(result.matched);
         } finally {
             const dir = u.parentOf(file);
             for (const i of [pane, 1 - pane]) {
@@ -2169,7 +2355,7 @@ export class FileManagerPanel {
      * state of external programs. View options and folder shortcuts are saved with OK;
      * program changes apply at once. `open` selects the tab (and slot) shown first.
      */
-    async settings(open: { tab?: 'view' | 'shortcuts' | 'integrations' | 'servers'; slot?: number } = {}): Promise<void> {
+    async settings(open: { tab?: 'view' | 'shortcuts' | 'filters' | 'integrations' | 'servers'; slot?: number } = {}): Promise<void> {
         await this.ready;
         const tools = this.services.tools;
         const statuses = await tools.checkAll(true);
@@ -2244,6 +2430,21 @@ export class FileManagerPanel {
                                 ],
                             },
                             {
+                                id: 'filters',
+                                label: 'Filters',
+                                fields: [
+                                    {
+                                        kind: 'message',
+                                        muted: true,
+                                        text:
+                                            'Filters choose the files and folders that copying, moving, adding to an archive and ' +
+                                            'deleting by filter (Alt+F8) work on. In those dialogs, each filter can be included (+) ' +
+                                            'or excluded (-). Changes are saved at once.',
+                                    },
+                                    this.filterListField(),
+                                ],
+                            },
+                            {
                                 id: 'integrations',
                                 label: 'Integrations',
                                 fields: [
@@ -2296,6 +2497,10 @@ export class FileManagerPanel {
                 }
                 if (field === 'servers') {
                     await this.serverAction(action, tests, update);
+                    return;
+                }
+                if (field === 'filters') {
+                    await this.filterAction(action, update);
                     return;
                 }
                 const id = field as ToolId;
@@ -2363,6 +2568,284 @@ export class FileManagerPanel {
             await config.update('confirmFilesLargerThan', limit, target);
         }
     }
+
+    // ---------------------------------------------------------------- filters
+
+    private setFilters(filters: FileFilter[]): void {
+        this.filters = filters;
+        this.saveState(FILTERS_KEY, () => filtersToStored(this.filters));
+    }
+
+    /** The filters as listed in the settings and the filter picker: sorted by name. */
+    private filterChoices(): FilterField['filters'] {
+        return sortFilters(this.filters).map(f => ({ id: f.id, name: f.name }));
+    }
+
+    /** The filter picker of an operation dialog (see filterActions). */
+    private filterField(required = false): FilterField {
+        return { kind: 'filter', id: 'filter', label: 'Filter', filters: this.filterChoices(), required };
+    }
+
+    /** "Edit filters..." of a filter picker: the settings on the Filters tab, then the new list. */
+    private readonly filterActions: DialogActionHandler = async (field, action, update) => {
+        if (field === 'filter' && action === 'edit') {
+            await this.settings({ tab: 'filters' });
+            update({ kind: 'filter', id: field, filters: this.filterChoices() });
+        }
+    };
+
+    /** The filters chosen in a filter picker, or undefined if none. */
+    private matcherFrom(value: string | boolean | undefined): ItemMatcher | undefined {
+        return ItemMatcher.from(this.filters, parseSelection(value));
+    }
+
+    /** After an operation with a filter that found nothing. */
+    private reportNoMatch(matched: boolean | undefined): void {
+        if (matched === false) {
+            void vscode.window.showInformationMessage('Nothing matches the filter.');
+        }
+    }
+
+    /** The filters in the settings. */
+    private filterListField(): ListField {
+        return {
+            kind: 'list',
+            id: 'filters',
+            empty: 'No filters yet.',
+            items: this.filterChoices().map(f => ({ id: f.id, label: f.name })),
+            itemActions: [
+                { id: 'edit', label: 'Edit...' },
+                { id: 'delete', label: 'Delete...' },
+            ],
+            actions: [{ id: 'add', label: 'Add...', title: 'Add a filter' }],
+        };
+    }
+
+    private async filterAction(action: string, update: (field: ListField) => void): Promise<void> {
+        const [verb, id] = action.split(':');
+        const filter = id ? this.filters.find(f => f.id === id) : undefined;
+        if (verb === 'add') {
+            await this.editFilter(undefined);
+        } else if (!filter) {
+            return;
+        } else if (verb === 'edit') {
+            await this.editFilter(filter);
+        } else if (verb === 'delete') {
+            const r = await this.dialog({
+                title: 'Delete filter',
+                fields: [{ kind: 'message', text: `Delete the filter "${filter.name}"?` }],
+                buttons: [{ id: 'ok', label: 'Delete', primary: true, danger: true }, CANCEL],
+            });
+            if (!r) {
+                return;
+            }
+            this.setFilters(this.filters.filter(f => f.id !== filter.id));
+        }
+        update(this.filterListField());
+    }
+
+    /**
+     * Dialog to add (`existing` undefined) or change a filter; saved on OK. Invalid input shows
+     * the dialog again with the message and the values typed.
+     */
+    private async editFilter(existing: FileFilter | undefined): Promise<boolean> {
+        const provider = attributeProvider();
+        let typed: Record<string, string | boolean> | undefined;
+        let error: string | undefined;
+        for (;;) {
+            const f = existing;
+            const text = (id: string, value: string | undefined) => String(typed?.[id] ?? value ?? '');
+            const check = (id: string, value: boolean) => (typed ? typed[id] === true : value);
+            const filesOnly = [{ id: 'files', in: [true] }];
+            const r = await this.dialog({
+                title: existing ? 'Edit filter' : 'Add filter',
+                fields: [
+                    ...(error ? [{ kind: 'message' as const, text: error, error: true }] : []),
+                    { kind: 'text', id: 'name', label: 'Name', value: text('name', f?.name), required: true },
+                    {
+                        kind: 'group',
+                        label: 'Applies to',
+                        inline: true,
+                        fields: [
+                            { kind: 'checkbox', id: 'files', label: 'Files', value: check('files', f?.files ?? true) },
+                            { kind: 'checkbox', id: 'dirs', label: 'Folders', value: check('dirs', f?.dirs ?? true) },
+                        ],
+                    },
+                    {
+                        kind: 'text',
+                        id: 'mask',
+                        label: 'Name mask(s), separated by ; - * and ? are placeholders',
+                        value: text('mask', f?.mask),
+                        placeholder: 'Any name; e.g. *.tmp;*.bak or bin',
+                        mono: true,
+                    },
+                    {
+                        kind: 'group',
+                        label: 'Size of files (e.g. 100KB, 2MB, 65536 - plain numbers are bytes)',
+                        fields: [
+                            {
+                                kind: 'row',
+                                fields: [
+                                    {
+                                        kind: 'text',
+                                        id: 'minSize',
+                                        label: 'At least',
+                                        value: text('minSize', f?.minSize !== undefined ? sizeText(f.minSize) : ''),
+                                        mono: true,
+                                        pattern: SIZE_PATTERN,
+                                        when: filesOnly,
+                                    },
+                                    {
+                                        kind: 'text',
+                                        id: 'maxSize',
+                                        label: 'At most',
+                                        value: text('maxSize', f?.maxSize !== undefined ? sizeText(f.maxSize) : ''),
+                                        mono: true,
+                                        pattern: SIZE_PATTERN,
+                                        when: filesOnly,
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        kind: 'group',
+                        label: 'Date (YYYY-MM-DD, optionally HH:mm or HH:mm:ss, local time)',
+                        fields: [
+                            {
+                                kind: 'row',
+                                widths: [2, 3, 3],
+                                fields: [
+                                    {
+                                        kind: 'select',
+                                        id: 'dateKind',
+                                        label: 'Date',
+                                        value: text('dateKind', f?.dateKind ?? 'write'),
+                                        options: Object.entries(DATE_KIND_LABELS).map(([value, label]) => ({ value, label })),
+                                    },
+                                    {
+                                        kind: 'text',
+                                        id: 'dateFrom',
+                                        label: 'From',
+                                        value: text('dateFrom', f?.dateFrom),
+                                        mono: true,
+                                        pattern: DATE_PATTERN,
+                                    },
+                                    {
+                                        kind: 'text',
+                                        id: 'dateTo',
+                                        label: 'To',
+                                        value: text('dateTo', f?.dateTo),
+                                        mono: true,
+                                        pattern: DATE_PATTERN,
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                    ...(provider.attributes.length
+                        ? [
+                              {
+                                  kind: 'group' as const,
+                                  label: 'Attributes (local files only)',
+                                  columns: 2,
+                                  fields: provider.attributes.map((a): DialogField => {
+                                      const typedValue = typed?.[`attr.${a.id}`];
+                                      return {
+                                          kind: 'checkbox' as const,
+                                          id: `attr.${a.id}`,
+                                          label: a.label,
+                                          value: typed ? (typedValue === 'mixed' ? 'mixed' : typedValue === true) : (f?.attrs[a.id] ?? 'mixed'),
+                                          tristate: true,
+                                          title: 'Checked: must be set; unchecked: must not be set; indeterminate: either',
+                                      };
+                                  }),
+                              },
+                          ]
+                        : []),
+                ],
+                buttons: [{ id: 'ok', label: existing ? 'Save' : 'Add', primary: true }, CANCEL],
+            });
+            if (!r) {
+                return false;
+            }
+            typed = r.values;
+            try {
+                const filter = this.filterFromValues(r.values, existing);
+                this.setFilters([...this.filters.filter(x => x.id !== filter.id), filter]);
+                return true;
+            } catch (e) {
+                error = errorMessage(e);
+            }
+        }
+    }
+
+    /** Reads the filter dialog; throws if a value is not valid. */
+    private filterFromValues(values: Record<string, string | boolean>, existing: FileFilter | undefined): FileFilter {
+        const name = String(values.name ?? '').trim();
+        const problem = filterNameProblem(name, this.filters, existing?.id);
+        if (problem) {
+            throw new Error(problem);
+        }
+        const files = values.files === true;
+        const dirs = values.dirs === true;
+        if (!files && !dirs) {
+            throw new Error('Check "Files", "Folders" or both.');
+        }
+        const size = (id: string, label: string) => {
+            const t = String(values[id] ?? '').trim();
+            if (!t || !files) {
+                return undefined;
+            }
+            const n = parseSize(t);
+            if (n === undefined) {
+                throw new Error(`"${t}" is not a valid size (${label}). Use e.g. 100KB, 2MB or a number of bytes.`);
+            }
+            return n;
+        };
+        const minSize = size('minSize', 'at least');
+        const maxSize = size('maxSize', 'at most');
+        if (minSize !== undefined && maxSize !== undefined && minSize > maxSize) {
+            throw new Error('The smallest size is larger than the largest one.');
+        }
+        const date = (id: string, label: string) => {
+            const t = String(values[id] ?? '').trim();
+            if (!t) {
+                return undefined;
+            }
+            if (parseDate(t) === undefined) {
+                throw new Error(`"${t}" is not a valid date (${label}). Use YYYY-MM-DD, optionally with HH:mm or HH:mm:ss.`);
+            }
+            return t;
+        };
+        const dateFrom = date('dateFrom', 'from');
+        const dateTo = date('dateTo', 'to');
+        if (dateFrom && dateTo && parseDate(dateFrom)! > parseDate(dateTo)!) {
+            throw new Error('The start date is after the end date.');
+        }
+        const dateKind = values.dateKind as TimeId;
+        const attrs: FileFilter['attrs'] = {};
+        for (const a of attributeProvider().attributes) {
+            const v = values[`attr.${a.id}`];
+            if (typeof v === 'boolean') {
+                attrs[a.id] = v;
+            }
+        }
+        return {
+            id: existing?.id ?? newFilterId(),
+            name,
+            files,
+            dirs,
+            mask: String(values.mask ?? '').trim(),
+            minSize,
+            maxSize,
+            dateFrom,
+            dateTo,
+            dateKind: dateKind in DATE_KIND_LABELS ? dateKind : 'write',
+            attrs,
+        };
+    }
+
 
     // ---------------------------------------------------------------- servers
 

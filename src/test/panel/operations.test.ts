@@ -53,7 +53,7 @@ describe('panel: file operations', () => {
                 field(d.spec, 'conflict').options.map((o: any) => o.value),
                 ['ask', 'skip', 'overwrite', 'overwriteNewer', 'rename'],
             );
-            assert.strictEqual(field(d.spec, 'filter').disabled, true);
+            assert.strictEqual(field(d.spec, 'filter').kind, 'filter');
             assert.deepStrictEqual(
                 d.spec.buttons.map((b: any) => b.id),
                 ['ok', 'cancel'],

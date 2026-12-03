@@ -58,11 +58,12 @@ Planned in upcoming releases:
 | F7 | Create folder (nested with `/`) |
 | F8, Del | Delete to Recycle Bin |
 | Shift+F8, Shift+Del | Delete permanently |
+| Alt+F8 | Delete by filter: what matches the chosen filters in the selected items (on "..": the whole folder) |
 | Alt+F1 / Alt+F2 | Choose source (drives, home, workspace folders) for the left / right pane; replaces the list open on the other pane |
 | Click on path | Choose source for that pane |
 | Alt+F7 | Find files (mask, text, case, location) |
 | Ctrl+R | Refresh |
-| F9 | Settings (view options, folder shortcuts, status of the 7z and rar executables, server connections) |
+| F9 | Settings (view options, folder shortcuts, filters, status of the 7z and rar executables, server connections) |
 | F10 | Running operations: progress, speed; Delete or X cancels one (after a confirmation), Esc closes |
 
 Moving to another folder clears the selection.
@@ -94,6 +95,32 @@ shortcut is edited in the settings (F9, tab "Folder Shortcuts"): add, remove, ch
 
 Left and right Ctrl are told apart by the file manager itself, so the view keys (Ctrl+1 / Ctrl+2)
 only work with the left Ctrl key.
+
+## Filters
+
+A filter is a named set of conditions, edited in the settings (F9, tab "Filters"):
+
+- **Applies to** files, folders or both (at least one).
+- **Name mask**: `;`-separated, `*` and `?` are placeholders, everything else is literal, case
+  is ignored (`bin`, `*.tmp;*.bak`, `foo.??r`). Empty: any name.
+- **Size** (at least / at most, inclusive): files only; a filter with a size never matches a folder.
+- **Date** (from / to, inclusive; modified, created or accessed). A date without a time covers the
+  whole day.
+- **Attributes** (Windows, local files): checked must be set, unchecked must not be set,
+  indeterminate (default) either. Where attributes are not known (archives, servers), an item
+  never matches a filter that asks for them.
+
+Copy, move, adding to an archive (F5 / F6 into an archive, Shift+F1) and delete by filter
+(Alt+F8) have a filter picker: each filter can be included (+) or excluded (-); "Edit filters..."
+opens the settings. An item matches if it matches all included filters and none of the excluded
+ones. The selected items and everything inside them are checked:
+
+- A folder matching an excluded filter is skipped with everything inside it.
+- Other folders are always entered, so `*.txt` also finds text files in subfolders. A folder is
+  created at the target if it matches itself or contains something that does.
+- A move, and delete by filter, remove a folder afterwards only if everything in it was taken.
+
+Delete by filter shows the number of files and folders found before anything is deleted.
 
 ## Development
 

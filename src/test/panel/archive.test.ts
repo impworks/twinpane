@@ -91,7 +91,7 @@ describe('panel: archives', () => {
             assert.deepStrictEqual(field(d.spec, 'password').when, [{ id: 'encryption', notIn: ['none'] }]);
             assert.ok(field(d.spec, 'split').when[0].in.includes('zip'));
             assert.strictEqual(field(d.spec, 'volumeSize').value, '100MB');
-            assert.strictEqual(field(d.spec, 'filter').disabled, true);
+            assert.strictEqual(field(d.spec, 'filter').kind, 'filter');
 
             const file = path.join(L, 'a.txt.zip');
             assert.ok(fs.statSync(file).size > 0);

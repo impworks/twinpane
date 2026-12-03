@@ -786,6 +786,10 @@ body {
 
 .dialog select {
     flex: 1;
+    /* As high as a text input (padding and border included), e.g. side by side in a row */
+    height: calc(var(--vscode-font-size, 13px) * 1.3 + 10px);
+    padding-top: 0;
+    padding-bottom: 0;
     color: var(--vscode-dropdown-foreground, var(--vscode-foreground));
     background: var(--vscode-dropdown-background, var(--vscode-input-background));
     border: 1px solid var(--vscode-dropdown-border, var(--vscode-input-border, transparent));
@@ -847,11 +851,47 @@ body {
     background: var(--vscode-inputOption-activeBackground, rgba(128, 128, 128, 0.25));
 }
 
+/* Drawn here, so the box has a visible border in every state (also indeterminate) */
 .dialog input[type='checkbox'] {
+    appearance: none;
+    flex: 0 0 auto;
+    display: inline-grid;
+    place-content: center;
     margin: 0;
-    width: 14px;
-    height: 14px;
-    accent-color: var(--vscode-checkbox-selectBackground, var(--vscode-focusBorder));
+    width: 15px;
+    height: 15px;
+    color: var(--vscode-checkbox-foreground, var(--vscode-foreground));
+    background: var(--vscode-checkbox-background, var(--vscode-input-background));
+    /* From the text color: theme borders of checkboxes are often hardly visible */
+    border: 1px solid color-mix(in srgb, var(--vscode-foreground, #ccc) 55%, transparent);
+    border-radius: 3px;
+    cursor: pointer;
+}
+
+.dialog input[type='checkbox']:focus-visible {
+    outline: 1px solid var(--vscode-focusBorder);
+    outline-offset: 1px;
+}
+
+.dialog input[type='checkbox']:checked:not(:indeterminate)::before {
+    content: '';
+    width: 4px;
+    height: 8px;
+    border: solid currentColor;
+    border-width: 0 2px 2px 0;
+    transform: translateY(-1px) rotate(45deg);
+}
+
+.dialog input[type='checkbox']:indeterminate::before {
+    content: '';
+    width: 7px;
+    height: 2px;
+    background: currentColor;
+}
+
+.dialog input[type='checkbox']:disabled {
+    opacity: 0.5;
+    cursor: default;
 }
 
 .dialog fieldset.group {
@@ -870,6 +910,13 @@ body {
     display: grid;
     grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
     column-gap: 16px;
+}
+
+/* Short fields next to each other, e.g. a few checkboxes */
+.dialog fieldset.group.inline {
+    flex-direction: row;
+    flex-wrap: wrap;
+    column-gap: 28px;
 }
 
 .dialog input[type='text']::placeholder {
@@ -1348,4 +1395,156 @@ body {
 .dialog button.busy {
     opacity: 0.5;
     cursor: default;
+}
+
+/* Filter picker of an operation dialog: a dropdown-like button, the list is fixed over the dialog */
+.dialog button.filter-toggle {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 6px;
+    text-align: left;
+    color: var(--vscode-dropdown-foreground, var(--vscode-foreground));
+    background: var(--vscode-dropdown-background, var(--vscode-input-background));
+    border: 1px solid var(--vscode-dropdown-border, var(--vscode-input-border, var(--border)));
+}
+
+.dialog button.filter-toggle:focus {
+    border-color: var(--vscode-focusBorder);
+    outline: none;
+}
+
+.dialog button.filter-toggle.invalid {
+    border-color: var(--vscode-inputValidation-errorBorder, var(--selected-fg));
+}
+
+.dialog .filter-toggle .summary {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.filter-menu {
+    position: fixed;
+    z-index: 21;
+    display: flex;
+    flex-direction: column;
+    max-width: min(520px, calc(100vw - 8px));
+    overflow: auto;
+    padding: 4px 0;
+    font-family: var(--vscode-font-family, sans-serif);
+    font-size: var(--vscode-font-size, 13px);
+    color: var(--vscode-menu-foreground, var(--vscode-foreground));
+    background: var(--vscode-menu-background, var(--vscode-editorWidget-background, var(--vscode-editor-background, #252526)));
+    border: 1px solid var(--vscode-menu-border, var(--vscode-widget-border, var(--border)));
+    border-radius: 4px;
+    box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.36));
+    outline: none;
+}
+
+.filter-menu[hidden] {
+    display: none;
+}
+
+.filter-menu .filter-item {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 12px 2px 6px;
+    outline: none;
+    cursor: pointer;
+}
+
+/* Tinted by the choice: blue when included, red when excluded */
+.filter-menu .filter-item.include {
+    background: rgba(31, 111, 208, 0.18);
+}
+
+.filter-menu .filter-item.exclude {
+    background: rgba(199, 46, 46, 0.18);
+}
+
+.filter-menu .filter-item:hover {
+    box-shadow: inset 0 0 0 100vmax rgba(128, 128, 128, 0.1);
+}
+
+/* The item with the keyboard focus (only after Down / Up) */
+.filter-menu .filter-item.current {
+    outline: 1px solid var(--vscode-focusBorder);
+    outline-offset: -1px;
+}
+
+.filter-menu .filter-item .name {
+    flex: 1;
+    min-width: 0;
+    margin-left: 4px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.filter-menu .muted {
+    color: var(--muted);
+}
+
+/* + (include) on blue, - (exclude) on red; faded unless chosen */
+.filter-menu button.mark {
+    flex: 0 0 auto;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    font: inherit;
+    font-weight: bold;
+    line-height: 1;
+    color: #fff;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    cursor: pointer;
+    opacity: 0.4;
+}
+
+.filter-menu button.mark:hover {
+    opacity: 0.75;
+}
+
+.filter-menu button.mark.include {
+    background: #1f6fd0;
+}
+
+.filter-menu button.mark.exclude {
+    background: #c72e2e;
+}
+
+.filter-menu button.mark.on {
+    opacity: 1;
+    border-color: var(--vscode-menu-foreground, var(--vscode-foreground));
+}
+
+.filter-menu .filter-empty {
+    padding: 3px 12px;
+}
+
+.filter-menu .separator {
+    margin: 4px 0;
+    border-top: 1px solid var(--vscode-menu-separatorBackground, var(--border));
+}
+
+.filter-menu button.filter-edit {
+    align-self: flex-start;
+    margin: 0 12px 2px;
+    padding: 2px 0;
+    font: inherit;
+    color: var(--vscode-textLink-foreground);
+    background: transparent;
+    border: none;
+    cursor: pointer;
+}
+
+.filter-menu button.filter-edit:hover {
+    color: var(--vscode-textLink-activeForeground, var(--vscode-textLink-foreground));
+    text-decoration: underline;
 }

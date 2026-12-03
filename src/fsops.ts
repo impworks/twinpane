@@ -1,6 +1,8 @@
 import * as vscode from 'vscode';
 import * as u from './uriUtil';
 import { anyFs, fsExtension, isDirStat, isRemote, listDir, readBytes, TransferWatch, tryStat } from './fsx';
+import { attributeProvider, AttrId } from './attributes';
+import type { ItemInfo, ItemMatcher } from './filters';
 import { Cancelled } from './util';
 import { sameRemote } from './remote/uri';
 import * as fs from 'fs';
@@ -43,11 +45,15 @@ export interface TransferOptions {
     ask(conflict: ConflictInfo): Promise<ConflictAnswer | undefined>;
     /** Needed when archives are involved; the transfer should run inside archives.batch(). */
     archives?: ArchiveManager;
+    /** Only the matching items are copied or moved (see planFiltered). */
+    filter?: ItemMatcher;
 }
 
 export interface TransferResult {
     done: number;
     skipped: number;
+    /** With a filter: whether anything matched it. */
+    matched?: boolean;
 }
 
 /** "name (1).ext", "name (2).ext", ... - the first one that does not exist yet. */
@@ -404,8 +410,18 @@ export async function transfer(
     let strategy = options.strategy;
     // Progress in bytes, unless the items are only renamed (moved on the same file system)
     const renaming = kind === 'move' && sources.length > 0 && (await isRename(sources[0], target));
+    let plans: FilteredPlan[] | undefined;
+    if (options.filter) {
+        progress.total?.(undefined, renaming ? 'items' : 'bytes');
+        progress.report({ message: 'Scanning...' });
+        plans = await planFiltered(sources, options.filter, token);
+        result.matched = plans.some(p => p.files.length || p.dirs.length);
+    }
     if (progress.total) {
-        if (renaming) {
+        if (plans) {
+            const files = plans.flatMap(p => p.files);
+            progress.total(renaming ? files.length : files.reduce((n, f) => n + f.size, 0), renaming ? 'items' : 'bytes');
+        } else if (renaming) {
             progress.total(sources.length > 1 ? sources.length : undefined, 'items');
         } else {
             progress.total(undefined, 'bytes');
@@ -523,6 +539,11 @@ export async function transfer(
         result.done++;
     };
 
+    if (plans) {
+        await transferPlanned(kind, plans, target, intoDir, one, renaming, options.archives, progress);
+        return result;
+    }
+
     const step = 100 / Math.max(1, sources.length);
     for (const src of sources) {
         const dest = intoDir ? vscode.Uri.joinPath(target, u.basename(src)) : target;
@@ -533,6 +554,304 @@ export async function transfer(
         progress.report({ increment: step });
     }
     return result;
+}
+
+// ---------------------------------------------------------------- filters
+
+/** A file or folder found by planFiltered. */
+interface PlanItem {
+    uri: vscode.Uri;
+    /** Path relative to the root, "/" separated; "" for the root itself. */
+    rel: string;
+    size: number;
+    mtime?: number;
+}
+
+/** A folder found by planFiltered. */
+interface PlanDir extends PlanItem {
+    /** Everything inside it is taken: after a move or delete it is empty. */
+    complete: boolean;
+}
+
+/** The items of one selected item that an operation with a filter works on. */
+export interface FilteredPlan {
+    root: vscode.Uri;
+    /** Matching files (and links, which are never entered), in walk order. */
+    files: PlanItem[];
+    /**
+     * Folders that match, or that contain something that does; parents before children. They
+     * are created at the target, and removed by a move or delete once they are empty.
+     */
+    dirs: PlanDir[];
+}
+
+type AttrMap = Map<string, Partial<Record<AttrId, boolean>>>;
+type Found = ItemInfo & { uri: vscode.Uri; link: boolean };
+
+/**
+ * The items inside a folder with what the filters test. Local items are read with lstat;
+ * `attrs` has the attributes of local items by lower-case path, if needed.
+ */
+async function listInfos(dir: vscode.Uri, attrs: AttrMap | undefined): Promise<Found[]> {
+    if (dir.scheme === 'file') {
+        const dirents = await fsp.readdir(dir.fsPath, { withFileTypes: true });
+        return Promise.all(dirents.map(d => localInfo(vscode.Uri.joinPath(dir, d.name), attrs)));
+    }
+    const ext = fsExtension(dir);
+    if (ext) {
+        // Sizes and times from one request
+        return (await ext.readEntries(dir)).map(e => ({
+            uri: vscode.Uri.joinPath(dir, e.name),
+            name: e.name,
+            dir: e.dir,
+            link: !!e.link,
+            size: e.size,
+            times: { write: e.mtime },
+        }));
+    }
+    const items = await anyFs.readDirectory(dir);
+    return Promise.all(
+        items.map(async ([name, type]) => {
+            const uri = vscode.Uri.joinPath(dir, name);
+            return virtualInfo(uri, name, await tryStat(uri), type);
+        }),
+    );
+}
+
+async function localInfo(uri: vscode.Uri, attrs: AttrMap | undefined): Promise<Found> {
+    const p = uri.fsPath;
+    let st = await fsp.lstat(p).catch(ignore);
+    const link = !!st?.isSymbolicLink();
+    if (link) {
+        // Matched as what it points to, but never entered
+        st = (await fsp.stat(p).catch(ignore)) ?? st;
+    }
+    return {
+        uri,
+        name: path.basename(p) || p,
+        dir: !!st?.isDirectory(),
+        link,
+        size: st && !st.isDirectory() ? st.size : undefined,
+        times: st ? { write: st.mtimeMs, access: st.atimeMs, creation: st.birthtimeMs || undefined } : {},
+        attrs: attrs?.get(p.toLowerCase()),
+    };
+}
+
+function virtualInfo(uri: vscode.Uri, name: string, st: vscode.FileStat | undefined, type = st?.type ?? vscode.FileType.File): Found {
+    const dir = (type & vscode.FileType.Directory) !== 0;
+    return {
+        uri,
+        name,
+        dir,
+        link: (type & vscode.FileType.SymbolicLink) !== 0,
+        size: st && !dir ? st.size : undefined,
+        times: st ? { write: st.mtime, creation: st.ctime > 0 ? st.ctime : undefined } : {},
+    };
+}
+
+/**
+ * Walks the given items and everything inside them and returns what an operation with the
+ * filter works on: the matching files, and the folders that match or contain something that
+ * does. A folder matching an excluded filter is skipped with its contents; other folders are
+ * always entered, so e.g. "*.txt" also finds the text files in subfolders.
+ */
+export async function planFiltered(roots: vscode.Uri[], filter: ItemMatcher, token: vscode.CancellationToken): Promise<FilteredPlan[]> {
+    let attrs: AttrMap | undefined;
+    const local = roots.filter(r => r.scheme === 'file');
+    if (filter.needsAttributes && local.length && attributeProvider().attributes.length) {
+        attrs = await attributeProvider().readTree(
+            local.map(r => r.fsPath),
+            token,
+        );
+    }
+    const plans: FilteredPlan[] = [];
+    for (const root of roots) {
+        const plan: FilteredPlan = { root, files: [], dirs: [] };
+        const visit = async (item: Found, rel: string): Promise<{ taken: boolean; complete: boolean }> => {
+            if (token.isCancellationRequested) {
+                throw new Cancelled();
+            }
+            if (!item.dir || item.link) {
+                if (filter.matches(item)) {
+                    plan.files.push({ uri: item.uri, rel, size: item.size ?? 0, mtime: item.times.write });
+                    return { taken: true, complete: true };
+                }
+                return { taken: false, complete: false };
+            }
+            if (filter.excludes(item)) {
+                return { taken: false, complete: false };
+            }
+            // Before its contents, so parents come first; removed again if nothing is taken
+            const entry: PlanDir = { uri: item.uri, rel, size: 0, mtime: item.times.write, complete: false };
+            const index = plan.dirs.length;
+            plan.dirs.push(entry);
+            const children = await listInfos(item.uri, attrs).catch(() => undefined);
+            let any = false;
+            // A folder that cannot be read is not known to be empty afterwards
+            let all = !!children;
+            for (const child of children ?? []) {
+                const r = await visit(child, rel ? `${rel}/${child.name}` : child.name);
+                any ||= r.taken;
+                all &&= r.complete;
+            }
+            if (!any && !filter.matches(item)) {
+                plan.dirs.splice(index, 1);
+                return { taken: false, complete: false };
+            }
+            entry.complete = all;
+            return { taken: true, complete: all };
+        };
+        const info = root.scheme === 'file' ? await localInfo(root, attrs) : virtualInfo(root, u.basename(root), await anyFs.stat(root));
+        await visit(info, '');
+        plans.push(plan);
+    }
+    return plans;
+}
+
+/** Where an item of a plan goes. */
+function plannedDest(plan: FilteredPlan, rel: string, target: vscode.Uri, intoDir: boolean): vscode.Uri {
+    const destRoot = intoDir ? vscode.Uri.joinPath(target, u.basename(plan.root)) : target;
+    return rel ? vscode.Uri.joinPath(destRoot, ...rel.split('/')) : destRoot;
+}
+
+/**
+ * The copy or move of transfer() with a filter: the folders of the plan are created, then the
+ * files go one by one (`one` handles conflicts); a move removes the folders it emptied.
+ */
+async function transferPlanned(
+    kind: 'copy' | 'move',
+    plans: FilteredPlan[],
+    target: vscode.Uri,
+    intoDir: boolean,
+    one: (src: vscode.Uri, dest: vscode.Uri) => Promise<void>,
+    renaming: boolean,
+    archives: ArchiveManager | undefined,
+    progress: Progress,
+): Promise<void> {
+    const count = plans.reduce((n, p) => n + p.files.length, 0);
+    const step = 100 / Math.max(1, count);
+    for (const plan of plans) {
+        const destRoot = plannedDest(plan, '', target, intoDir);
+        if (plan.dirs.length) {
+            if (u.isSame(plan.root, destRoot)) {
+                throw new Error(`Cannot ${kind} "${u.displayPath(plan.root)}" onto itself.`);
+            }
+            if (u.isInside(destRoot, plan.root)) {
+                throw new Error(`Cannot ${kind} "${u.displayPath(plan.root)}" into its own subfolder.`);
+            }
+        }
+        for (const d of plan.dirs) {
+            const dest = plannedDest(plan, d.rel, target, intoDir);
+            const st = await tryStat(dest);
+            if (!st) {
+                await createDirectoryAny(dest, archives);
+            } else if (!isDirStat(st)) {
+                throw new Error(`"${u.displayPath(dest)}" already exists and is not a folder.`);
+            }
+        }
+        for (const f of plan.files) {
+            await one(f.uri, plannedDest(plan, f.rel, target, intoDir));
+            if (renaming) {
+                progress.advance?.(1);
+            }
+            progress.report({ increment: step });
+        }
+        // Deepest first
+        for (const d of [...plan.dirs].reverse()) {
+            const dest = plannedDest(plan, d.rel, target, intoDir);
+            if (dest.scheme === 'file' && d.mtime !== undefined) {
+                // Creating the contents changed it
+                await fsp.utimes(dest.fsPath, new Date(), new Date(d.mtime)).catch(ignore);
+            }
+            if (kind === 'move' && d.complete) {
+                const removeIfEmpty = async () => {
+                    try {
+                        await deleteAny(d.uri, false, archives);
+                    } catch {
+                        // Not empty because some items were skipped - keep it
+                    }
+                };
+                const inArchive = isArchiveUri(d.uri) || isArchiveUri(dest);
+                await (inArchive && archives ? archives.afterCommit(removeIfEmpty) : removeIfEmpty());
+            }
+        }
+    }
+}
+
+/** What deletePlanned removes at most: the files, and the folders that it empties. */
+export function plannedDeletions(plans: FilteredPlan[]): { files: number; dirs: number; bytes: number } {
+    let files = 0;
+    let dirs = 0;
+    let bytes = 0;
+    for (const p of plans) {
+        files += p.files.length;
+        dirs += p.dirs.filter(d => d.complete).length;
+        bytes += p.files.reduce((n, f) => n + f.size, 0);
+    }
+    return { files, dirs, bytes };
+}
+
+/**
+ * Deletes the files of the plans, then the folders that are empty afterwards (only those
+ * whose whole contents matched). Archives need an archive batch, like deleteItems.
+ */
+export async function deletePlanned(
+    plans: FilteredPlan[],
+    useTrash: boolean,
+    progress: Progress,
+    token: vscode.CancellationToken,
+    archives?: ArchiveManager,
+): Promise<void> {
+    const { files, dirs } = plannedDeletions(plans);
+    progress.total?.(files + dirs, 'items');
+    const step = 100 / Math.max(1, files + dirs);
+    const check = () => {
+        if (token.isCancellationRequested) {
+            throw new Cancelled();
+        }
+    };
+    for (const plan of plans) {
+        for (const f of plan.files) {
+            check();
+            progress.report({ message: u.displayPath(f.uri) });
+            if (isArchiveUri(f.uri)) {
+                await deleteAny(f.uri, false, archives);
+            } else if (f.uri.scheme === 'file' && !useTrash) {
+                // Links are removed, never followed
+                const st = await fsp.lstat(f.uri.fsPath).catch(ignore);
+                if (st?.isSymbolicLink()) {
+                    await fsp.unlink(f.uri.fsPath);
+                } else if (st) {
+                    // force: also read-only files on Windows
+                    await fsp.rm(f.uri.fsPath, { force: true });
+                }
+            } else {
+                await anyFs.delete(f.uri, { recursive: false, useTrash });
+            }
+            progress.advance?.(1);
+            progress.report({ increment: step });
+        }
+        for (const d of [...plan.dirs].reverse()) {
+            if (!d.complete) {
+                continue;
+            }
+            check();
+            try {
+                if (d.uri.scheme === 'file') {
+                    // Only if it really is empty: the Recycle Bin would take what is left inside too
+                    if (!(await fsp.readdir(d.uri.fsPath)).length) {
+                        await (useTrash ? anyFs.delete(d.uri, { recursive: false, useTrash: true }) : fsp.rmdir(d.uri.fsPath));
+                    }
+                } else {
+                    await deleteAny(d.uri, false, archives);
+                }
+            } catch {
+                // Not empty, e.g. something was added meanwhile - keep it
+            }
+            progress.advance?.(1);
+            progress.report({ increment: step });
+        }
+    }
 }
 
 export async function deleteItems(
