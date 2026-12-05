@@ -2,8 +2,9 @@
   "name": "twin-pane-commander",
   "displayName": "Twin Pane Commander",
   "description": "Keyboard-driven two-pane file manager in an editor tab (Far Manager / Norton Commander style).",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "impworks",
+  "icon": "media/icon.png",
   "private": true,
   "engines": {
     "vscode": "^1.90.0"

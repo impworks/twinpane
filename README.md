@@ -4,6 +4,8 @@ Two-panel file manager inside Visual Studio Code.
 
 <a href="https://raw.githubusercontent.com/impworks/twinpane/refs/heads/main/docs/screenshots/screen1.png" target="_blank"><img width="550" alt="main view" src="https://raw.githubusercontent.com/impworks/twinpane/refs/heads/main/docs/screenshots/screen1.png" /></a>
 
+**[Download from VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=impworks.twin-pane-commander)**
+
 Features:
 
 * Files and folders:
@@ -11,6 +13,7 @@ Features:
     * View and change file attributes
     * Find by name / content
     * Create symlinks and directory junctions
+    * Filter files by date, size, name, and attributes
 * Archives:
     * ZIP and TAR supported natively
     * 7-zip and RAR supported if you have them installed
