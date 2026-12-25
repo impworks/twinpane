@@ -40,6 +40,7 @@ const PANEL_COMMANDS = [
     'openFolder',
     'openFolderNewWindow',
     'openTerminal',
+    'runCommand',
 ];
 
 describe('extension', () => {
@@ -90,7 +91,9 @@ describe('extension', () => {
             const contributed = new Set(ext.packageJSON.contributes.commands.map((c: any) => c.command));
             for (const k of ext.packageJSON.contributes.keybindings) {
                 assert.ok(contributed.has(k.command), k.command);
-                assert.strictEqual(k.when, 'twinPane.focused', k.command);
+                // Alt+digit only while "Run in folder" is open, see run.test.ts
+                const when = /^alt\+\d$/.test(k.key) ? 'twinPane.focused && twinPane.runDialog' : 'twinPane.focused';
+                assert.strictEqual(k.when, when, `${k.command} (${k.key})`);
             }
         });
 

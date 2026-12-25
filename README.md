@@ -14,6 +14,7 @@ Features:
     * Find by name / content
     * Create symlinks and directory junctions
     * Filter files by date, size, name, and attributes
+    * Run a command in a folder, with predefined commands and a history
 * Archives:
     * ZIP and TAR supported natively
     * 7-zip and RAR supported if you have them installed
@@ -45,6 +46,7 @@ Planned in upcoming releases:
 | Shift+Enter | Open folder in the system's file manager (File Explorer); on `..` the current folder |
 | Ctrl+Enter / Ctrl+Shift+Enter | Open folder in VS Code, in this / a new window; on `..` the current folder (local folders only) |
 | Ctrl+Shift+T | Open a new terminal in the folder under the cursor; on `..` the current folder (local folders only) |
+| Ctrl+Shift+R | Run a command in the folder under the cursor, in a window of its own; on `..` or a file the current folder (local folders only) |
 | Backspace | Go up |
 | Ctrl+Up, Ctrl+PageUp | Go up (out of an archive at its root); at the root of a drive, choose a source |
 | Ctrl+PageDown | Enter folder or archive |
@@ -66,7 +68,7 @@ Planned in upcoming releases:
 | Click on path | Choose source for that pane |
 | Alt+F7 | Find files (mask, text, case, location) |
 | Ctrl+R | Refresh |
-| F9 | Settings (view options, folder shortcuts, filters, status of the 7z and rar executables, server connections) |
+| F9 | Settings (view options, folder shortcuts, commands, filters, status of the 7z and rar executables, server connections) and the list of keys (tab "Help") |
 | F10 | Running operations: progress, speed; Delete or X cancels one (after a confirmation), Esc closes |
 
 Moving to another folder clears the selection.
@@ -98,6 +100,39 @@ shortcut is edited in the settings (F9, tab "Folder Shortcuts"): add, remove, ch
 
 Left and right Ctrl are told apart by the file manager itself, so the view keys (Ctrl+1 / Ctrl+2)
 only work with the left Ctrl key.
+
+## Running commands
+
+Ctrl+Shift+R asks for a command and runs it in the folder under the cursor (on `..` or a file:
+the current folder), in a window of its own. For example, `wt -- claude` opens Windows Terminal
+with Claude Code in that folder. Enter runs the command, Esc closes the dialog. The folder is
+shown at the top; only local folders can be used.
+
+- **Predefined commands**: up to ten, listed at the top of the dialog. Alt+1...9, 0 (or a click)
+  runs one at once. They are edited in the settings (F9, tab "Commands"): add, remove, change,
+  reorder, optionally with a name.
+- **History**: while you type, the commands run before that start with the typed text (case is
+  ignored) are listed below the input, most recent first. Down / Up go through them, Down in the
+  empty input lists all of them; a click takes one into the input. The history has no limit and
+  does not expire; "Clear..." in the settings (F9, tab "Commands") empties it. Predefined
+  commands run with Alt+N are not added to it.
+
+On Windows the command is started like in the "Run" box of the system (with `start` of
+`cmd.exe`): programs get their own window (console programs a new console), documents and URLs
+open with their application, internal commands and batch files run in a console window that
+stays open. `%NAME%` variables are replaced; `&`, `|`, `<` and `>` are passed on with the
+command. If the command cannot be found, Windows says so, and it does not join the history.
+
+"Run as administrator" in the dialog (Windows only) starts the command, typed or predefined,
+with administrator rights: Windows asks for them first (the question names the Windows Command
+Processor, which then starts the command in the folder). Answering "No" starts nothing. The
+box is off every time the dialog opens. If VS Code itself runs as administrator, every command
+has the rights anyway, and the box is set and cannot be changed. Folders the administrator
+account cannot reach, such as network drives connected for your own account only, are refused.
+
+On Linux and macOS the command is run by the shell without a terminal: programs with a window
+show it, console programs need a terminal in the command (`gnome-terminal -- htop`,
+`open -a Terminal .`).
 
 ## Filters
 

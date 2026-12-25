@@ -66,6 +66,19 @@ import {
     toEdited,
     toStored,
 } from './shortcuts';
+import { keyHelp, KeyHelpGroup } from './keys';
+import {
+    addToHistory,
+    commandsFromEdited,
+    commandsFromStored,
+    historyFromStored,
+    isElevated,
+    launch,
+    Launcher,
+    MAX_RUN_COMMANDS,
+    RunCommand,
+    sameCommands,
+} from './run';
 import { checkKeyFile, isAnonymous, RemoteManager, RemotePrompts } from './remote/manager';
 import type { HostKeyInfo } from './remote/session';
 import {
@@ -203,6 +216,8 @@ type DialogField =
       }
     | { kind: 'message'; text: string; muted?: boolean; mono?: boolean; error?: boolean }
     | { kind: 'info'; rows: [string, string][] }
+    /** Keys and what they do, in groups; a list that scrolls on its own (see src/keys.ts). */
+    | { kind: 'keys'; id: string; groups: KeyHelpGroup[] }
     | {
           kind: 'group';
           label: string;
@@ -222,7 +237,37 @@ type DialogField =
     | StatusField
     | ShortcutsField
     | ListField
-    | FilterField;
+    | FilterField
+    | RunField
+    | CommandsField;
+
+/**
+ * The command input of "Run in folder": the predefined commands (if any) above a text input
+ * that suggests the commands of the history starting with the typed text. Its value is the
+ * typed command. A predefined command (Alt+1...9, 0 by position, or a click) closes the dialog
+ * with the button "preset:<index>".
+ */
+interface RunField {
+    kind: 'run';
+    id: string;
+    label: string;
+    placeholder?: string;
+    presets: { command: string; name: string }[];
+    /** Most recent first. */
+    history: string[];
+}
+
+/**
+ * Editor of the predefined commands of "Run in folder": a list of at most `max` commands (add,
+ * remove, reorder) and inputs for command and name of the selected one. Its value is the JSON
+ * of { command, name }[].
+ */
+interface CommandsField {
+    kind: 'commands';
+    id: string;
+    items: { command: string; name: string }[];
+    max: number;
+}
 
 /**
  * The filter picker of an operation: a button that opens the list of filters, each of which
@@ -300,7 +345,8 @@ interface StatusField {
     label: string;
     /** Muted text under the label: what the item is for. */
     description?: string;
-    state: 'ok' | 'error' | 'warning' | 'busy';
+    /** "info": plain text without a status dot. */
+    state: 'ok' | 'error' | 'warning' | 'busy' | 'info';
     text: string;
     /** Second line, e.g. the path of a program. */
     detail?: string;
@@ -521,7 +567,11 @@ const NO_CONNECTING = JSON.stringify([null, null]);
 const VIEWS_KEY = 'twinPane.views';
 const SHORTCUTS_KEY = 'twinPane.folderShortcuts';
 const FILTERS_KEY = 'twinPane.filters';
+const RUN_COMMANDS_KEY = 'twinPane.runCommands';
+const RUN_HISTORY_KEY = 'twinPane.runHistory';
 const FOCUS_CONTEXT = 'twinPane.focused';
+/** Set while "Run in folder" is open: Alt+digit then belongs to it (see package.json). */
+const RUN_CONTEXT = 'twinPane.runDialog';
 
 /**
  * Owns the webview tab. The host side keeps the folder of each pane and does all
@@ -545,6 +595,14 @@ export class FileManagerPanel {
     private filters: FileFilter[];
     /** The folders of the shortcut menu shown last, see pickShortcut. */
     private shortcutMenu: { slot: number; items: FolderShortcut[] } | undefined;
+    /** Predefined commands of "Run in folder"; kept here because globalState writes are queued (see saveState). */
+    private runCommands: RunCommand[];
+    /** Commands run with "Run in folder", most recent first; kept here like runCommands. */
+    private runHistory: string[];
+    /** Starts the command of "Run in folder". */
+    private launcher: Launcher = launch;
+    /** Windows: VS Code has administrator rights, and with it every command it starts. */
+    private elevated: () => Promise<boolean> = isElevated;
     private focused = false;
     private lastSearch: { mask: string; text: string; caseSensitive: boolean; location: SearchLocation } = {
         mask: '*.*',
@@ -609,6 +667,10 @@ export class FileManagerPanel {
         this.paths = this.initialPaths();
         this.shortcuts = fromStored(services.context.globalState.get(SHORTCUTS_KEY));
         this.filters = filtersFromStored(services.context.globalState.get(FILTERS_KEY));
+        this.runCommands = commandsFromStored(services.context.globalState.get(RUN_COMMANDS_KEY));
+        this.runHistory = historyFromStored(services.context.globalState.get(RUN_HISTORY_KEY));
+        // Asked now, so "Run in folder" opens without a delay
+        void isElevated();
         panel.webview.html = this.html();
         this.disposables.push(
             panel.webview.onDidReceiveMessage((m: Inbound) => this.onMessage(m).catch(showError)),
@@ -642,6 +704,7 @@ export class FileManagerPanel {
         }
         this.cancelDialogs();
         void vscode.commands.executeCommand('setContext', FOCUS_CONTEXT, false);
+        void vscode.commands.executeCommand('setContext', RUN_CONTEXT, false);
         if (this.tasksTimer) {
             clearInterval(this.tasksTimer);
             this.tasksTimer = undefined;
@@ -1519,6 +1582,130 @@ export class FileManagerPanel {
         }
     }
 
+    // ---------------------------------------------------------- run in folder
+
+    /**
+     * The folder "Run in folder" works in: the folder under the cursor of the active pane,
+     * otherwise (on "..", a file or nothing) the folder of the pane. Local folders only.
+     */
+    private runFolder(): vscode.Uri | undefined {
+        const pane = this.active;
+        const uri = this.folderAt(pane, this.ui.panes[pane]?.cursor) ?? this.paths[pane];
+        if (uri.scheme !== 'file') {
+            void vscode.window.showInformationMessage('Commands can only be run in local folders.');
+            return undefined;
+        }
+        return uri;
+    }
+
+    /**
+     * Ctrl+Shift+R: asks for a command and starts it in the folder under the cursor, in a
+     * window of its own (see launch). The dialog lists the predefined commands, which
+     * Alt+1...9, 0 start at once, and suggests the commands of the history while typing.
+     * A typed command joins the history once it was started. Windows: "Run as administrator"
+     * starts it (typed or predefined) with administrator rights, which Windows asks for.
+     */
+    async runCommand(): Promise<void> {
+        const folder = this.runFolder();
+        if (!folder) {
+            return;
+        }
+        const presets = this.runCommands;
+        const windows = process.platform === 'win32';
+        const admin = windows && (await this.elevated());
+        let r: DialogResult | undefined;
+        // Alt+digit is a VS Code keybinding too (open editor N); ours replaces it meanwhile
+        void vscode.commands.executeCommand('setContext', RUN_CONTEXT, true);
+        try {
+            r = await this.dialog({
+                title: 'Run in folder',
+                fields: [
+                    { kind: 'message', text: u.displayPath(folder), muted: true, mono: true },
+                    {
+                        kind: 'run',
+                        id: 'command',
+                        label: 'Command',
+                        placeholder: 'Program with arguments, or a file to open',
+                        presets: presets.map(c => ({ command: c.command, name: c.name ?? '' })),
+                        history: this.runHistory,
+                    },
+                    ...(windows
+                        ? [
+                              {
+                                  kind: 'checkbox' as const,
+                                  id: 'admin',
+                                  label: 'Run as administrator',
+                                  // VS Code with administrator rights passes them on anyway
+                                  value: admin,
+                                  disabled: admin,
+                                  title: admin
+                                      ? 'VS Code runs as administrator, and so does every command it starts.'
+                                      : 'Windows asks for administrator rights when the command is started.',
+                              },
+                          ]
+                        : []),
+                ],
+                buttons: [{ id: 'ok', label: 'Run', primary: true }, CANCEL],
+            });
+        } finally {
+            void vscode.commands.executeCommand('setContext', RUN_CONTEXT, false);
+        }
+        if (!r) {
+            return;
+        }
+        const picked = /^preset:(\d+)$/.exec(r.button);
+        const command = (picked ? (presets[Number(picked[1])]?.command ?? '') : String(r.values.command ?? '')).trim();
+        if (!command) {
+            return;
+        }
+        const elevated = windows && r.values.admin === true;
+        // False: the system has reported that it could not be started, or the rights were refused
+        if ((await this.launcher(command, folder.fsPath, { elevated })) && !picked) {
+            this.setRunHistory(addToHistory(this.runHistory, command));
+        }
+    }
+
+    private setRunCommands(commands: RunCommand[]): void {
+        this.runCommands = commands;
+        this.saveState(RUN_COMMANDS_KEY, () => this.runCommands);
+    }
+
+    private setRunHistory(history: string[]): void {
+        this.runHistory = history;
+        this.saveState(RUN_HISTORY_KEY, () => this.runHistory);
+    }
+
+    /** The command history in the settings, with "Clear". */
+    private runHistoryField(): StatusField {
+        const count = this.runHistory.length;
+        return {
+            kind: 'status',
+            id: 'runHistory',
+            label: 'Command history',
+            description: 'Commands typed in "Run in folder" are suggested there when a new one starts the same way.',
+            state: 'info',
+            text: count === 0 ? 'Empty' : count === 1 ? '1 command' : `${count} commands`,
+            actions: count ? [{ id: 'clear', label: 'Clear...', title: 'Forget all commands of the history' }] : [],
+        };
+    }
+
+    /** "Clear..." of the command history in the settings; applies at once. */
+    private async clearRunHistory(update: (field: StatusField) => void): Promise<void> {
+        const count = this.runHistory.length;
+        if (!count) {
+            return;
+        }
+        const r = await this.dialog({
+            title: 'Clear command history',
+            fields: [{ kind: 'message', text: `Forget ${count === 1 ? 'the command' : `all ${count} commands`} of the history?` }],
+            buttons: [{ id: 'ok', label: 'Clear', primary: true, danger: true }, CANCEL],
+        });
+        if (r) {
+            this.setRunHistory([]);
+            update(this.runHistoryField());
+        }
+    }
+
     // ----------------------------------------------------------- selection
 
     /** The item under the cursor; not ".." and not an item blocked by a task. */
@@ -2352,15 +2539,19 @@ export class FileManagerPanel {
 
     /**
      * F9: view options and settings that VS Code's settings editor cannot show, such as the
-     * state of external programs. View options and folder shortcuts are saved with OK;
-     * program changes apply at once. `open` selects the tab (and slot) shown first.
+     * state of external programs. View options, folder shortcuts and the predefined commands
+     * are saved with OK; program changes apply at once. The last tab lists the keys of the
+     * file manager. `open` selects the tab (and slot) shown first.
      */
-    async settings(open: { tab?: 'view' | 'shortcuts' | 'filters' | 'integrations' | 'servers'; slot?: number } = {}): Promise<void> {
+    async settings(
+        open: { tab?: 'view' | 'shortcuts' | 'commands' | 'filters' | 'integrations' | 'servers' | 'help'; slot?: number } = {},
+    ): Promise<void> {
         await this.ready;
         const tools = this.services.tools;
         const statuses = await tools.checkAll(true);
         const view = readViewSettings();
         const shortcuts = this.shortcuts;
+        const runCommands = this.runCommands;
         /** Results of "Test" while the dialog is open, by connection id. */
         const tests = new Map<string, { state: 'ok' | 'error' | 'busy'; text: string }>();
         const r = await this.dialog(
@@ -2430,6 +2621,26 @@ export class FileManagerPanel {
                                 ],
                             },
                             {
+                                id: 'commands',
+                                label: 'Commands',
+                                fields: [
+                                    {
+                                        kind: 'message',
+                                        muted: true,
+                                        text:
+                                            'Ctrl+Shift+R runs a command in the folder under the cursor, in a window of its own. ' +
+                                            'The commands below are listed there; Alt+1...9, 0 runs one at once.',
+                                    },
+                                    {
+                                        kind: 'commands',
+                                        id: 'runCommands',
+                                        items: runCommands.map(c => ({ command: c.command, name: c.name ?? '' })),
+                                        max: MAX_RUN_COMMANDS,
+                                    },
+                                    this.runHistoryField(),
+                                ],
+                            },
+                            {
                                 id: 'filters',
                                 label: 'Filters',
                                 fields: [
@@ -2480,6 +2691,21 @@ export class FileManagerPanel {
                                     },
                                 ],
                             },
+                            {
+                                id: 'help',
+                                label: 'Help',
+                                fields: [
+                                    {
+                                        kind: 'message',
+                                        muted: true,
+                                        text:
+                                            'The keys of the file manager while no dialog is open. Most of them are VS Code ' +
+                                            'keybindings and can be changed in its Keyboard Shortcuts (search for "Twin Pane"); ' +
+                                            'this list shows the defaults.',
+                                    },
+                                    { kind: 'keys', id: 'keys', groups: keyHelp() },
+                                ],
+                            },
                         ],
                     },
                 ],
@@ -2501,6 +2727,12 @@ export class FileManagerPanel {
                 }
                 if (field === 'filters') {
                     await this.filterAction(action, update);
+                    return;
+                }
+                if (field === 'runHistory') {
+                    if (action === 'clear') {
+                        await this.clearRunHistory(update);
+                    }
                     return;
                 }
                 const id = field as ToolId;
@@ -2553,6 +2785,12 @@ export class FileManagerPanel {
             const edited = fromEdited(r.values.shortcuts, this.paths[this.active], shortcuts);
             if (!sameSlots(edited, this.shortcuts)) {
                 this.setShortcuts(edited);
+            }
+        }
+        if (typeof r.values.runCommands === 'string') {
+            const edited = commandsFromEdited(r.values.runCommands, runCommands);
+            if (!sameCommands(edited, this.runCommands)) {
+                this.setRunCommands(edited);
             }
         }
         // The configuration change event sends the new settings to the webview
@@ -3773,6 +4011,7 @@ export class FileManagerPanel {
   <div id="popup" hidden></div>
   <div id="modal" hidden></div>
   <script nonce="${nonce}" src="${media('hotkeys.js')}"></script>
+  <script nonce="${nonce}" src="${media('run.js')}"></script>
   <script nonce="${nonce}" src="${media('main.js')}"></script>
 </body>
 </html>`;

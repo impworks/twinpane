@@ -7,6 +7,8 @@
     /** Ctrl+digit keys, see media/hotkeys.js. */
     const hotkeys = /** @type {any} */ (window).twinPaneHotkeys;
     const ctrlKeys = hotkeys.createCtrlTracker();
+    /** Keys and suggestions of "Run in folder", see media/run.js. */
+    const runKeys = /** @type {any} */ (window).twinPaneRun;
 
     const fontSize = parseFloat(getComputedStyle(document.body).fontSize) || 13;
     const ROW_H = Math.ceil(fontSize * 1.6);
@@ -1220,10 +1222,11 @@
      *   onAction?: (field: string, action: string, value?: string, values?: Record<string, string | boolean>) => void,
      *   updaters: Map<string, (update: any) => void>, values: Map<string, () => string>,
      *   validators: (() => boolean)[], afterShow?: (() => void)[], hostId?: number,
-     *   returnFocus?: Element | null }} OpenDialog
+     *   returnFocus?: Element | null, onKey?: (e: KeyboardEvent) => boolean }} OpenDialog
      *
      * `updaters`: per field id, applies a "dialogUpdate" of the host. `values` and `validators`:
      * fields with their own value (e.g. the folder shortcuts editor) and checks run on OK.
+     * `onKey`: keys of a field that work everywhere in the dialog; true if it took the key.
      */
 
     /** The dialog on top, which has the focus and the keys. @type {OpenDialog | null} */
@@ -1589,6 +1592,25 @@
                     parent.append(grid);
                     break;
                 }
+                case 'keys': {
+                    // Keys and their actions in groups (see src/keys.ts). The list scrolls on its
+                    // own, so the buttons of the dialog stay in view; it can take the focus, so
+                    // the arrow and paging keys scroll it.
+                    const list = el('div', 'keys');
+                    list.tabIndex = 0;
+                    list.setAttribute('role', 'group');
+                    list.setAttribute('aria-label', 'Keys');
+                    for (const g of f.groups) {
+                        list.append(el('div', 'keys-group', g.label));
+                        for (const r of g.rows) {
+                            const keys = el('div', 'keys-keys');
+                            for (const k of r.keys) keys.append(el('kbd', '', k));
+                            list.append(keys, el('div', 'keys-action', r.action));
+                        }
+                    }
+                    parent.append(list);
+                    break;
+                }
                 case 'group': {
                     const group = el('fieldset', 'group' + (f.columns ? ' columns' : f.inline ? ' inline' : ''));
                     if (f.columns) group.style.setProperty('--columns', String(f.columns));
@@ -1651,6 +1673,12 @@
                     break;
                 case 'filter':
                     buildFilterField(f, parent, d, uid);
+                    break;
+                case 'run':
+                    buildRunField(f, parent, d, uid);
+                    break;
+                case 'commands':
+                    buildCommands(f, parent, d, uid);
                     break;
                 case 'list': {
                     const wrap = el('div', 'field list-field');
@@ -2162,6 +2190,312 @@
         });
     }
 
+    /** How many commands of the history are suggested at most (see buildRunField). */
+    const MAX_SUGGESTIONS = 50;
+
+    /**
+     * Command input of "Run in folder" (see RunField in src/panel.ts): the predefined commands,
+     * the input and, below it, the commands of the history that start with the typed text
+     * (most recent first). Alt+1...9, 0 or a click runs a predefined command at once: the
+     * dialog closes with the button "preset:<index>". Down / Up go through the suggestions and
+     * put them into the input (Up from the first one brings the typed text back); Down without
+     * suggestions lists the whole history. Enter runs what the input shows.
+     * @param {any} f @param {HTMLElement} parent @param {OpenDialog} d @param {string} uid
+     */
+    function buildRunField(f, parent, d, uid) {
+        /** @type {{ command: string, name: string }[]} */
+        const presets = (f.presets ?? []).slice(0, 10);
+        /** @type {string[]} */
+        const history = f.history ?? [];
+        const wrap = el('div', 'field run');
+
+        const input = /** @type {HTMLInputElement} */ (el('input', 'mono'));
+        input.type = 'text';
+        input.id = uid;
+        input.spellcheck = false;
+        input.autocomplete = 'off';
+        if (f.placeholder) input.placeholder = f.placeholder;
+        input.setAttribute('aria-autocomplete', 'list');
+
+        /** @param {number} i */
+        const runPreset = i => {
+            if (!presets[i] || d !== dialog) return;
+            input.value = presets[i].command;
+            finishDialog(`preset:${i}`);
+        };
+
+        if (presets.length) {
+            const list = el('div', 'run-presets');
+            presets.forEach((p, i) => {
+                const row = el('div', 'run-preset');
+                row.append(el('span', 'key', `Alt+${runKeys.keyOf(i)}`));
+                if (p.name) row.append(el('span', 'name', p.name), el('span', 'command mono muted', p.command));
+                else row.append(el('span', 'command mono', p.command));
+                row.title = p.command;
+                // Keeps the focus in the input
+                row.addEventListener('mousedown', ev => ev.preventDefault());
+                row.addEventListener('click', () => runPreset(i));
+                list.append(row);
+            });
+            wrap.append(list);
+        }
+
+        const suggestions = el('div', 'run-suggestions');
+        suggestions.setAttribute('role', 'listbox');
+        suggestions.setAttribute('aria-label', 'Command history');
+        suggestions.hidden = true;
+        addLabel(wrap, uid, f.label);
+        wrap.append(input, suggestions);
+        parent.append(wrap);
+        d.inputs.set(f.id, input);
+        d.required.add(f.id);
+
+        /** What the user typed; the input shows the highlighted suggestion instead. */
+        let typed = '';
+        /** @type {string[]} */
+        let items = [];
+        /** Highlighted suggestion; -1: none, the input shows the typed text. */
+        let index = -1;
+
+        function render() {
+            suggestions.replaceChildren(
+                ...items.map((text, i) => {
+                    const row = el('div', 'run-suggestion mono' + (i === index ? ' current' : ''), text);
+                    row.setAttribute('role', 'option');
+                    row.setAttribute('aria-selected', String(i === index));
+                    row.title = text;
+                    // Taken over to be changed or run with Enter
+                    row.addEventListener('mousedown', ev => {
+                        ev.preventDefault();
+                        typed = text;
+                        input.value = text;
+                        input.classList.remove('invalid');
+                        show([]);
+                        input.focus();
+                    });
+                    return row;
+                }),
+            );
+            suggestions.hidden = !items.length;
+            suggestions.querySelector('.current')?.scrollIntoView({ block: 'nearest' });
+        }
+
+        /** @param {string[]} next */
+        function show(next) {
+            items = next;
+            index = -1;
+            render();
+        }
+
+        /** @param {number} i */
+        function highlight(i) {
+            index = i;
+            input.value = i >= 0 ? items[i] : typed;
+            input.classList.remove('invalid');
+            render();
+        }
+
+        input.addEventListener('input', () => {
+            input.classList.remove('invalid');
+            typed = input.value;
+            show(typed.trim() ? runKeys.suggest(history, typed, MAX_SUGGESTIONS) : []);
+        });
+        input.addEventListener('keydown', e => {
+            if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+            if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                if (!items.length) show(runKeys.suggest(history, typed, MAX_SUGGESTIONS));
+                if (index < items.length - 1) highlight(index + 1);
+            } else if (e.key === 'ArrowUp' && items.length) {
+                e.preventDefault();
+                if (index >= 0) highlight(index - 1);
+            }
+        });
+
+        // Alt+digit, wherever the focus is in the dialog; also swallowed without a command on the key
+        d.onKey = e => {
+            const i = runKeys.presetIndex(e);
+            if (i === undefined || e.getModifierState('AltGraph')) return false;
+            e.preventDefault();
+            if (!e.repeat) runPreset(i);
+            return true;
+        };
+    }
+
+    /**
+     * Editor of the predefined commands of "Run in folder" (see CommandsField in src/panel.ts):
+     * the commands in the order of their keys (Alt+1...9, 0), and command / name inputs for
+     * the selected one.
+     * @param {any} f @param {HTMLElement} parent @param {OpenDialog} d @param {string} uid
+     */
+    function buildCommands(f, parent, d, uid) {
+        const max = typeof f.max === 'number' ? f.max : 10;
+        /** @type {{ command: string, name: string }[]} */
+        const items = (f.items ?? []).map((/** @type {any} */ i) => ({ command: String(i.command ?? ''), name: String(i.name ?? '') }));
+        let sel = items.length ? 0 : -1;
+
+        /**
+         * @param {string} label @param {string} title @param {() => void} onClick
+         * @returns {HTMLButtonElement}
+         */
+        const button = (label, title, onClick) => {
+            const b = /** @type {HTMLButtonElement} */ (el('button', 'secondary small', label));
+            b.type = 'button';
+            b.title = title;
+            b.addEventListener('click', onClick);
+            return b;
+        };
+
+        const wrap = el('div', 'field shortcuts commands');
+
+        const list = el('div', 'shortcut-list');
+        list.tabIndex = 0;
+        list.setAttribute('role', 'listbox');
+        list.setAttribute('aria-label', 'Commands');
+        list.addEventListener('keydown', e => {
+            const n = items.length;
+            if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                const step = e.key === 'ArrowUp' ? -1 : 1;
+                e.preventDefault();
+                if (e.ctrlKey || e.altKey) moveSelected(step);
+                else if (n) select(Math.max(0, Math.min(n - 1, sel + step)));
+            } else if (e.key === 'Home' || e.key === 'End') {
+                e.preventDefault();
+                if (n) select(e.key === 'Home' ? 0 : n - 1);
+            } else if (e.key === 'Delete') {
+                e.preventDefault();
+                remove();
+            } else if (e.key === 'Insert') {
+                e.preventDefault();
+                add();
+            }
+        });
+
+        const addBtn = button('Add', 'Add a command (Insert)', () => add());
+        const removeBtn = button('Remove', 'Remove the selected command (Delete)', () => remove());
+        const upBtn = button('Move up', 'Move the selected command up (Ctrl+Up)', () => moveSelected(-1));
+        const downBtn = button('Move down', 'Move the selected command down (Ctrl+Down)', () => moveSelected(1));
+        const actions = el('div', 'shortcut-actions');
+        actions.append(addBtn, removeBtn, upBtn, downBtn);
+
+        /** @param {string} label @param {string} id @param {string} placeholder */
+        const input = (label, id, placeholder) => {
+            const row = el('div', 'field inline');
+            const inp = /** @type {HTMLInputElement} */ (el('input'));
+            inp.type = 'text';
+            inp.id = `${uid}-${id}`;
+            inp.spellcheck = false;
+            inp.autocomplete = 'off';
+            inp.placeholder = placeholder;
+            addLabel(row, inp.id, label);
+            row.append(inp);
+            return { row, inp };
+        };
+        const commandField = input('Command', 'command', 'Program with arguments, e.g. wt -- claude');
+        commandField.inp.classList.add('mono');
+        const nameField = input('Name', 'name', 'Optional; shown in front of the command');
+        commandField.inp.addEventListener('input', () => {
+            if (sel < 0) return;
+            items[sel].command = commandField.inp.value;
+            commandField.inp.classList.remove('invalid');
+            renderList();
+        });
+        nameField.inp.addEventListener('input', () => {
+            if (sel < 0) return;
+            items[sel].name = nameField.inp.value;
+            renderList();
+        });
+
+        wrap.append(list, actions, commandField.row, nameField.row);
+        parent.append(wrap);
+
+        /** @param {number} i */
+        function select(i) {
+            sel = i;
+            refresh();
+        }
+
+        function add() {
+            if (items.length >= max) return;
+            items.push({ command: '', name: '' });
+            sel = items.length - 1;
+            refresh();
+            commandField.inp.focus();
+        }
+
+        function remove() {
+            if (sel < 0) return;
+            const focused = document.activeElement;
+            items.splice(sel, 1);
+            sel = Math.min(sel, items.length - 1);
+            refresh();
+            // The button is disabled once the list is empty
+            if (sel < 0 && focused === removeBtn) addBtn.focus();
+        }
+
+        /** @param {number} step */
+        function moveSelected(step) {
+            const to = sel + step;
+            if (sel < 0 || to < 0 || to >= items.length) return;
+            const focused = document.activeElement;
+            [items[sel], items[to]] = [items[to], items[sel]];
+            sel = to;
+            refresh();
+            // At the end of the list the button gets disabled and would lose the focus
+            if (focused instanceof HTMLButtonElement && focused.disabled) list.focus();
+        }
+
+        function renderList() {
+            const rows = items.map((it, i) => {
+                const row = el('div', 'shortcut' + (i === sel ? ' current' : ''));
+                row.setAttribute('role', 'option');
+                row.setAttribute('aria-selected', String(i === sel));
+                row.append(
+                    el('span', 'muted', `Alt+${runKeys.keyOf(i)}`),
+                    el('span', 'name' + (it.name.trim() ? '' : ' muted'), it.name.trim() || '(no name)'),
+                    el('span', 'command mono', it.command),
+                );
+                row.title = it.command;
+                row.addEventListener('mousedown', () => select(i));
+                return row;
+            });
+            if (!rows.length) rows.push(el('div', 'empty muted', `No commands. Up to ${max} can be added.`));
+            list.replaceChildren(...rows);
+            list.querySelector('.current')?.scrollIntoView({ block: 'nearest' });
+        }
+
+        function refresh() {
+            renderList();
+            const has = sel >= 0;
+            const it = has ? items[sel] : undefined;
+            commandField.inp.value = it?.command ?? '';
+            nameField.inp.value = it?.name ?? '';
+            commandField.inp.classList.remove('invalid');
+            for (const x of [commandField.inp, nameField.inp, removeBtn]) x.disabled = !has;
+            commandField.row.classList.toggle('disabled', !has);
+            nameField.row.classList.toggle('disabled', !has);
+            upBtn.disabled = !has || sel === 0;
+            downBtn.disabled = !has || sel === items.length - 1;
+            addBtn.disabled = items.length >= max;
+            addBtn.title = items.length >= max ? `There is one key per command: ${max} at most` : 'Add a command (Insert)';
+        }
+
+        refresh();
+
+        d.values.set(f.id, () => JSON.stringify(items.map(i => ({ command: i.command.trim(), name: i.name.trim() }))));
+        // Every entry needs a command
+        d.validators.push(() => {
+            const i = items.findIndex(it => !it.command.trim());
+            if (i < 0) return true;
+            sel = i;
+            refresh();
+            revealInTabs(wrap);
+            commandField.inp.classList.add('invalid');
+            commandField.inp.focus();
+            return false;
+        });
+    }
+
     /** Value of an input for conditions; disabled inputs have none. @param {DialogInput | undefined} input */
     function inputValue(input) {
         if (!input || input.disabled) return undefined;
@@ -2282,6 +2616,7 @@
             updaters: new Map(),
             values: new Map(),
             validators: [],
+            onKey: undefined,
         });
         d.box.className = spec.wide ? 'dialog wide' : 'dialog';
         fillDialog(d, spec);
@@ -2437,6 +2772,7 @@
     /** @param {KeyboardEvent} e */
     function dialogKey(e) {
         if (!dialog) return;
+        if (dialog.onKey?.(e)) return;
         const target = /** @type {HTMLElement} */ (e.target);
         switch (e.key) {
             case 'Escape':
