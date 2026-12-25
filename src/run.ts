@@ -109,9 +109,12 @@ export interface LaunchOptions {
 /** Starts `command` in the folder `cwd`; see launch. */
 export type Launcher = (command: string, cwd: string, options?: LaunchOptions) => Promise<boolean>;
 
-/** Programs of Windows by their full path, so nothing of that name in a folder or in PATH is taken. */
+/**
+ * Programs of Windows by their full path, so nothing of that name in a folder or in PATH is taken.
+ * Always a Windows path, also where the code only runs in tests (path.join would use "/" there).
+ */
 function system32(...parts: string[]): string {
-    return path.join(process.env.SystemRoot || process.env.windir || 'C:\\Windows', 'System32', ...parts);
+    return path.win32.join(process.env.SystemRoot || process.env.windir || 'C:\\Windows', 'System32', ...parts);
 }
 
 /**
