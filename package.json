@@ -2,7 +2,7 @@
   "name": "twin-pane-commander",
   "displayName": "Twin Pane Commander",
   "description": "Keyboard-driven two-pane file manager in an editor tab (Far Manager / Norton Commander style).",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "impworks",
   "icon": "media/icon.png",
   "private": true,
@@ -154,6 +154,11 @@
         "category": "Twin Pane"
       },
       {
+        "command": "twinPane.runCommand",
+        "title": "Run Command in Folder",
+        "category": "Twin Pane"
+      },
+      {
         "command": "twinPane.panelKey",
         "title": "Panel Key (handled by the file manager)",
         "category": "Twin Pane"
@@ -293,6 +298,62 @@
         "key": "ctrl+shift+t",
         "mac": "cmd+shift+t",
         "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.runCommand",
+        "key": "ctrl+shift+r",
+        "mac": "cmd+shift+r",
+        "when": "twinPane.focused"
+      },
+      {
+        "command": "twinPane.panelKey",
+        "key": "alt+1",
+        "when": "twinPane.focused && twinPane.runDialog"
+      },
+      {
+        "command": "twinPane.panelKey",
+        "key": "alt+2",
+        "when": "twinPane.focused && twinPane.runDialog"
+      },
+      {
+        "command": "twinPane.panelKey",
+        "key": "alt+3",
+        "when": "twinPane.focused && twinPane.runDialog"
+      },
+      {
+        "command": "twinPane.panelKey",
+        "key": "alt+4",
+        "when": "twinPane.focused && twinPane.runDialog"
+      },
+      {
+        "command": "twinPane.panelKey",
+        "key": "alt+5",
+        "when": "twinPane.focused && twinPane.runDialog"
+      },
+      {
+        "command": "twinPane.panelKey",
+        "key": "alt+6",
+        "when": "twinPane.focused && twinPane.runDialog"
+      },
+      {
+        "command": "twinPane.panelKey",
+        "key": "alt+7",
+        "when": "twinPane.focused && twinPane.runDialog"
+      },
+      {
+        "command": "twinPane.panelKey",
+        "key": "alt+8",
+        "when": "twinPane.focused && twinPane.runDialog"
+      },
+      {
+        "command": "twinPane.panelKey",
+        "key": "alt+9",
+        "when": "twinPane.focused && twinPane.runDialog"
+      },
+      {
+        "command": "twinPane.panelKey",
+        "key": "alt+0",
+        "when": "twinPane.focused && twinPane.runDialog"
       },
       {
         "command": "twinPane.panelKey",
@@ -495,6 +556,10 @@
         },
         {
           "command": "twinPane.openTerminal",
+          "when": "false"
+        },
+        {
+          "command": "twinPane.runCommand",
           "when": "false"
         },
         {

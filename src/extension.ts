@@ -61,7 +61,8 @@ export function activate(context: vscode.ExtensionContext): TwinPaneApi {
         }),
         // Ctrl+0..9 and Ctrl+Shift+0..9: the webview handles them, as only it can tell the left
         // Ctrl key from the right one (media/hotkeys.js). The keybinding keeps VS Code's own
-        // commands on these keys (focus editor group N) from running.
+        // commands on these keys (focus editor group N) from running. The same goes for
+        // Alt+0..9 while "Run in folder" is open (media/run.js; otherwise: open editor N).
         vscode.commands.registerCommand('twinPane.panelKey', () => undefined),
     );
 
@@ -89,6 +90,7 @@ export function activate(context: vscode.ExtensionContext): TwinPaneApi {
         'twinPane.openFolder': p => p.openFolderInVsCode(false),
         'twinPane.openFolderNewWindow': p => p.openFolderInVsCode(true),
         'twinPane.openTerminal': p => p.openTerminal(),
+        'twinPane.runCommand': p => p.runCommand(),
         'twinPane.viewBrief': async p => p.setView('brief'),
         'twinPane.viewDetailed': async p => p.setView('detailed'),
     };

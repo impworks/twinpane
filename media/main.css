@@ -1150,6 +1150,11 @@ body {
     animation: pulse 1s ease-in-out infinite alternate;
 }
 
+/* Plain text, e.g. the size of the command history */
+.dialog .status-state.info .dot {
+    display: none;
+}
+
 @keyframes pulse {
     to {
         opacity: 0.25;
@@ -1253,6 +1258,80 @@ body {
 .dialog .shortcuts .field.inline input {
     flex: 1 1 auto;
     min-width: 0;
+}
+
+/* Predefined commands of "Run in folder" in the settings: key, name, command */
+.dialog .shortcuts.commands .shortcut {
+    grid-template-columns: 6ch minmax(8ch, 18ch) 1fr;
+}
+
+.dialog .shortcuts.commands .field.inline .label {
+    min-width: 9ch;
+}
+
+/* "Run in folder": predefined commands, the input and the suggestions from the history */
+.dialog .run-presets,
+.dialog .run-suggestions {
+    padding: 2px 0;
+    border: 1px solid var(--vscode-widget-border, var(--border));
+    border-radius: 2px;
+}
+
+.dialog .run-presets {
+    margin-bottom: 6px;
+}
+
+.dialog .run-suggestions {
+    max-height: calc(var(--row-h) * 8 + 6px);
+    overflow-y: auto;
+}
+
+.dialog .run-suggestions[hidden] {
+    display: none;
+}
+
+.dialog .run-preset,
+.dialog .run-suggestion {
+    padding: 1px 8px;
+    line-height: var(--row-h);
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.dialog .run-preset {
+    display: flex;
+    gap: 2ch;
+}
+
+.dialog .run-preset .key {
+    flex: 0 0 6ch;
+    color: var(--muted);
+}
+
+.dialog .run-preset .name {
+    flex: 0 1 auto;
+    min-width: 6ch;
+}
+
+.dialog .run-preset .command {
+    flex: 1 1 0;
+    min-width: 0;
+}
+
+.dialog .run-preset span,
+.dialog .run-suggestion {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.dialog .run-preset:hover,
+.dialog .run-suggestion:hover {
+    background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.15));
+}
+
+.dialog .run-suggestion.current {
+    background: var(--cursor-bg);
+    color: var(--cursor-fg);
 }
 
 /* Text field with a button next to it, e.g. a key file and "Browse..." */
