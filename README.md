@@ -68,7 +68,7 @@ Planned in upcoming releases:
 | Click on path | Choose source for that pane |
 | Alt+F7 | Find files (mask, text, case, location) |
 | Ctrl+R | Refresh |
-| F9 | Settings (view options, folder shortcuts, commands, filters, status of the 7z and rar executables, server connections) |
+| F9 | Settings (view options, folder shortcuts, commands, filters, status of the 7z and rar executables, server connections) and the list of keys (tab "Help") |
 | F10 | Running operations: progress, speed; Delete or X cancels one (after a confirmation), Esc closes |
 
 Moving to another folder clears the selection.

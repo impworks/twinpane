@@ -5,7 +5,8 @@ import * as path from 'path';
 import { findSevenZip, makeTempDir, writeTree } from '../helpers';
 import { formatDate } from '../../util';
 import { attributeProvider } from '../../attributes';
-import { closeCurrent, field, messages, PanelHarness, sleep, until } from './harness';
+import { keyHelp } from '../../keys';
+import { closeCurrent, dialogDefaults, field, messages, PanelHarness, sleep, until } from './harness';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -58,7 +59,7 @@ describe('panel: settings, attributes and search', () => {
             assert.strictEqual(tabs.kind, 'tabs');
             assert.deepStrictEqual(
                 tabs.tabs.map((t: any) => t.id),
-                ['view', 'shortcuts', 'commands', 'filters', 'integrations', 'servers'],
+                ['view', 'shortcuts', 'commands', 'filters', 'integrations', 'servers', 'help'],
             );
             assert.strictEqual(field(s, 'dateFormat').value, 'YYYY-MM-DD HH:mm');
             assert.strictEqual(field(s, 'showExt').value, 'name');
@@ -76,6 +77,36 @@ describe('panel: settings, attributes and search', () => {
             assert.ok(rar.actions.some((a: any) => a.id === 'browse'));
             assert.ok(rar.actions.some((a: any) => a.id === 'recheck'), 'not found: "Check again"');
             assert.ok(/RAR archives/.test(rar.note));
+        });
+
+        it('the Help tab lists the keys of the file manager', async function () {
+            this.timeout(20000);
+            const [d] = await h.run(() => h.panel.settings({ tab: 'help' }), 'cancel');
+            const tabs = d.spec.fields[0];
+            assert.strictEqual(tabs.active, 'help');
+            const help = tabs.tabs.find((t: any) => t.id === 'help');
+            assert.strictEqual(help.label, 'Help');
+            assert.deepStrictEqual(
+                help.fields.map((f: any) => f.kind),
+                ['message', 'keys'],
+            );
+            const keys = field(d.spec, 'keys');
+            assert.deepStrictEqual(keys.groups, keyHelp());
+            const rows = keys.groups.flatMap((g: any) => g.rows);
+            const actionOf = (key: string) => rows.find((r: any) => r.keys.includes(key))?.action;
+            assert.strictEqual(actionOf('F5'), 'Copy to the other pane');
+            assert.strictEqual(actionOf('Left Ctrl+2'), 'Detailed view');
+            assert.ok(/Settings/.test(actionOf('F9')));
+            assert.deepStrictEqual(rows.find((r: any) => r.keys.includes('F8')).keys, ['F8', 'Del']);
+        });
+
+        it('the Help tab has no values: OK changes nothing', async function () {
+            this.timeout(20000);
+            const mark = h.mark();
+            const [d] = await h.run(() => h.panel.settings({ tab: 'help' }), {});
+            assert.ok(!('keys' in dialogDefaults(d.spec.fields)));
+            assert.strictEqual(views().inspect('dateFormat')?.globalValue, undefined);
+            assert.deepStrictEqual(h.since(mark, 'config'), []);
         });
 
         it('OK stores only the changed view options and sends the new config', async function () {

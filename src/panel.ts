@@ -66,6 +66,7 @@ import {
     toEdited,
     toStored,
 } from './shortcuts';
+import { keyHelp, KeyHelpGroup } from './keys';
 import {
     addToHistory,
     commandsFromEdited,
@@ -215,6 +216,8 @@ type DialogField =
       }
     | { kind: 'message'; text: string; muted?: boolean; mono?: boolean; error?: boolean }
     | { kind: 'info'; rows: [string, string][] }
+    /** Keys and what they do, in groups; a list that scrolls on its own (see src/keys.ts). */
+    | { kind: 'keys'; id: string; groups: KeyHelpGroup[] }
     | {
           kind: 'group';
           label: string;
@@ -2537,11 +2540,11 @@ export class FileManagerPanel {
     /**
      * F9: view options and settings that VS Code's settings editor cannot show, such as the
      * state of external programs. View options, folder shortcuts and the predefined commands
-     * are saved with OK; program changes apply at once. `open` selects the tab (and slot)
-     * shown first.
+     * are saved with OK; program changes apply at once. The last tab lists the keys of the
+     * file manager. `open` selects the tab (and slot) shown first.
      */
     async settings(
-        open: { tab?: 'view' | 'shortcuts' | 'commands' | 'filters' | 'integrations' | 'servers'; slot?: number } = {},
+        open: { tab?: 'view' | 'shortcuts' | 'commands' | 'filters' | 'integrations' | 'servers' | 'help'; slot?: number } = {},
     ): Promise<void> {
         await this.ready;
         const tools = this.services.tools;
@@ -2686,6 +2689,21 @@ export class FileManagerPanel {
                                         mono: true,
                                         pattern: SIZE_PATTERN,
                                     },
+                                ],
+                            },
+                            {
+                                id: 'help',
+                                label: 'Help',
+                                fields: [
+                                    {
+                                        kind: 'message',
+                                        muted: true,
+                                        text:
+                                            'The keys of the file manager while no dialog is open. Most of them are VS Code ' +
+                                            'keybindings and can be changed in its Keyboard Shortcuts (search for "Twin Pane"); ' +
+                                            'this list shows the defaults.',
+                                    },
+                                    { kind: 'keys', id: 'keys', groups: keyHelp() },
                                 ],
                             },
                         ],

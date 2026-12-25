@@ -1592,6 +1592,25 @@
                     parent.append(grid);
                     break;
                 }
+                case 'keys': {
+                    // Keys and their actions in groups (see src/keys.ts). The list scrolls on its
+                    // own, so the buttons of the dialog stay in view; it can take the focus, so
+                    // the arrow and paging keys scroll it.
+                    const list = el('div', 'keys');
+                    list.tabIndex = 0;
+                    list.setAttribute('role', 'group');
+                    list.setAttribute('aria-label', 'Keys');
+                    for (const g of f.groups) {
+                        list.append(el('div', 'keys-group', g.label));
+                        for (const r of g.rows) {
+                            const keys = el('div', 'keys-keys');
+                            for (const k of r.keys) keys.append(el('kbd', '', k));
+                            list.append(keys, el('div', 'keys-action', r.action));
+                        }
+                    }
+                    parent.append(list);
+                    break;
+                }
                 case 'group': {
                     const group = el('fieldset', 'group' + (f.columns ? ' columns' : f.inline ? ' inline' : ''));
                     if (f.columns) group.style.setProperty('--columns', String(f.columns));
