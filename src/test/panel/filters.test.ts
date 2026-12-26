@@ -5,7 +5,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import { makeTempDir, readTree, writeTree } from '../helpers';
-import { closeCurrent, field, globalState, messages, PanelHarness, until } from './harness';
+import { closeCurrent, field, messages, PanelHarness, savedState, until } from './harness';
 import type { FileFilter } from '../../filters';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -47,7 +47,7 @@ describe('panel: filters', () => {
         await tmp.cleanup();
     });
 
-    const stored = () => globalState(h).get<any[]>('twinPane.filters') ?? [];
+    const stored = () => savedState(h).get<any[]>('twinPane.filters') ?? [];
 
     describe('settings tab', () => {
         it('lists the filters alphabetically by name', async () => {

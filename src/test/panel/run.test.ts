@@ -1,13 +1,12 @@
 // "Run in folder" (Ctrl+Shift+R): the dialog with the predefined commands and the history,
-// starting the command in the folder under the cursor, and the "Commands" tab of the settings.
+// starting the command in the folder of the active pane, and the "Commands" tab of the settings.
 // The command is never really started: the launcher of the panel is replaced.
 import * as assert from 'assert';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { EXTENSION_ID, makeTempDir, writeTree } from '../helpers';
-import { FileManagerPanel } from '../../panel';
 import { archiveUri } from '../../archive/uri';
-import { closeCurrent, Dialog, field, globalState, messages, PanelHarness, sleep, until } from './harness';
+import { closeCurrent, Dialog, field, messages, PanelHarness, savedState, sleep, until } from './harness';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -46,17 +45,16 @@ describe('panel: run in folder', () => {
     });
     afterEach(async () => {
         await h.close();
-        await globalState(h).update(COMMANDS_KEY, undefined);
-        await globalState(h).update(HISTORY_KEY, undefined);
+        await savedState(h).update(COMMANDS_KEY, undefined);
+        await savedState(h).update(HISTORY_KEY, undefined);
         await closeCurrent();
         await tmp.cleanup();
     });
 
-    /** Stored value once it satisfies `ready` (globalState writes are echoed back asynchronously). */
-    const stored = async (key: string, ready: (s: any) => boolean) => {
-        await FileManagerPanel.saving;
+    /** Stored value once it satisfies `ready`. */
+    const stored = (key: string, ready: (s: any) => boolean) => {
         return until(() => {
-            const s = globalState(h).get<any>(key);
+            const s = savedState(h).get<any>(key);
             return s && ready(s) ? s : undefined;
         }, `stored ${key}`);
     };
@@ -67,13 +65,14 @@ describe('panel: run in folder', () => {
     const sameFolder = (a: string, b: string) => assert.strictEqual(a.toLowerCase(), b.toLowerCase());
 
     describe('dialog', () => {
-        it('asks for a command and starts it in the folder under the cursor', async () => {
+        it('asks for a command and starts it in the folder of the active pane', async () => {
+            // Not in the folder under the cursor
             await h.select(0, 'sub');
             const [d] = await type('  wt -- claude ');
             assert.strictEqual(d.spec.title, 'Run in folder');
             assert.deepStrictEqual(
                 messages(d.spec).map(m => m.toLowerCase()),
-                [path.join(L, 'sub').toLowerCase()],
+                [L.toLowerCase()],
             );
             const f = field(d.spec, 'command');
             assert.strictEqual(f.kind, 'run');
@@ -88,10 +87,10 @@ describe('panel: run in folder', () => {
             );
             assert.strictEqual(launched.length, 1);
             assert.strictEqual(launched[0].command, 'wt -- claude');
-            sameFolder(launched[0].cwd, path.join(L, 'sub'));
+            sameFolder(launched[0].cwd, L);
         });
 
-        it('on "..", a file or nothing it is the folder of the active pane', async () => {
+        it('on "..", a file or nothing it is the folder of the active pane as well', async () => {
             await h.select(1, '..');
             await type('one');
             await h.select(0, 'a.txt');
@@ -195,7 +194,7 @@ describe('panel: run in folder', () => {
                     ['again', false],
                 ],
             );
-            sameFolder(launched[0].cwd, path.join(L, 'sub'));
+            sameFolder(launched[0].cwd, L);
             assert.deepStrictEqual(h.p.runHistory, ['again', 'typed']);
         });
 
@@ -248,7 +247,6 @@ describe('panel: run in folder', () => {
         it('survives reopening the panel', async () => {
             await h.select(0, 'sub');
             await type('keep me');
-            await FileManagerPanel.saving;
             await h.close();
             await open();
             const [d] = await h.run(() => h.panel.runCommand(), 'cancel');
@@ -278,7 +276,7 @@ describe('panel: run in folder', () => {
                 launched.map(l => l.command),
                 ['explorer .', 'wt -- claude'],
             );
-            sameFolder(launched[0].cwd, path.join(L, 'sub'));
+            sameFolder(launched[0].cwd, L);
             assert.deepStrictEqual(h.p.runHistory, []);
         });
 
@@ -460,8 +458,8 @@ describe('panel: run in folder (live webview)', function () {
     });
     afterEach(async () => {
         await h.close();
-        await globalState(h).update(COMMANDS_KEY, undefined);
-        await globalState(h).update(HISTORY_KEY, undefined);
+        await savedState(h).update(COMMANDS_KEY, undefined);
+        await savedState(h).update(HISTORY_KEY, undefined);
         await closeCurrent();
         await tmp.cleanup();
     });

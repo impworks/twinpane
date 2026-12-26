@@ -48,10 +48,9 @@ import {
     formatBytes,
     formatDate,
     parseDate,
-    pendingStateWrites,
-    queueStateWrite,
     showError,
 } from './util';
+import { StateStore } from './state';
 import { attributeProvider, AttrId, ItemProps, PropsChange, TimeId } from './attributes';
 import {
     EditedSlot,
@@ -113,6 +112,8 @@ export interface Services {
     archives: ArchiveManager;
     tools: ExternalTools;
     remote: RemoteManager;
+    /** What is kept between sessions: folders, views, shortcuts, filters, commands. */
+    state: StateStore;
 }
 
 /** Cursor and selection as reported by the webview. */
@@ -580,22 +581,17 @@ const RUN_CONTEXT = 'twinPane.runDialog';
 export class FileManagerPanel {
     static current: FileManagerPanel | undefined;
     static readonly viewType = 'twinPane.view';
-    /** Pending globalState writes, see queueStateWrite(). */
-    static get saving(): Promise<void> {
-        return pendingStateWrites();
-    }
-
     private readonly paths: vscode.Uri[];
     private readonly listings: Map<string, Entry>[] = [new Map(), new Map()];
     private ui: UiState = { active: 0, panes: [{ selected: [] }, { selected: [] }] };
     private sourceItems: SourceItem[] = [];
-    /** Folder shortcuts; kept here because globalState writes are queued (see saveState). */
+    /** Folder shortcuts, as stored (see saveState). */
     private shortcuts: ShortcutSlots;
-    /** Filters for mass operations; kept here because globalState writes are queued (see saveState). */
+    /** Filters for mass operations, as stored (see saveState). */
     private filters: FileFilter[];
     /** The folders of the shortcut menu shown last, see pickShortcut. */
     private shortcutMenu: { slot: number; items: FolderShortcut[] } | undefined;
-    /** Predefined commands of "Run in folder"; kept here because globalState writes are queued (see saveState). */
+    /** Predefined commands of "Run in folder", as stored (see saveState). */
     private runCommands: RunCommand[];
     /** Commands run with "Run in folder", most recent first; kept here like runCommands. */
     private runHistory: string[];
@@ -665,10 +661,10 @@ export class FileManagerPanel {
         this.resourceRoots = roots;
         this.ready = new Promise(resolve => (this.markReady = resolve));
         this.paths = this.initialPaths();
-        this.shortcuts = fromStored(services.context.globalState.get(SHORTCUTS_KEY));
-        this.filters = filtersFromStored(services.context.globalState.get(FILTERS_KEY));
-        this.runCommands = commandsFromStored(services.context.globalState.get(RUN_COMMANDS_KEY));
-        this.runHistory = historyFromStored(services.context.globalState.get(RUN_HISTORY_KEY));
+        this.shortcuts = fromStored(services.state.get(SHORTCUTS_KEY));
+        this.filters = filtersFromStored(services.state.get(FILTERS_KEY));
+        this.runCommands = commandsFromStored(services.state.get(RUN_COMMANDS_KEY));
+        this.runHistory = historyFromStored(services.state.get(RUN_HISTORY_KEY));
         // Asked now, so "Run in folder" opens without a delay
         void isElevated();
         panel.webview.html = this.html();
@@ -726,17 +722,18 @@ export class FileManagerPanel {
     // ------------------------------------------------------------------ state
 
     private initialPaths(): vscode.Uri[] {
-        const saved = this.services.context.globalState.get<string[]>(PATHS_KEY);
+        const saved = this.services.state.get<string[]>(PATHS_KEY);
         const fallback = vscode.workspace.workspaceFolders?.[0]?.uri ?? vscode.Uri.file(os.homedir());
         return [0, 1].map(i => (saved?.[i] ? vscode.Uri.parse(saved[i]) : fallback));
     }
 
     private savePaths(): void {
-        this.saveState(PATHS_KEY, () => this.paths.map(p => p.toString()));
+        this.saveState(PATHS_KEY, this.paths.map(p => p.toString()));
     }
 
-    private saveState(key: string, value: () => unknown): void {
-        void queueStateWrite(this.services.context.globalState, key, value);
+    /** Keeps `value` for the next start; see StateStore for why not in globalState directly. */
+    private saveState(key: string, value: unknown): void {
+        void this.services.state.update(key, value);
     }
 
     private updateFocusContext(): void {
@@ -1232,7 +1229,7 @@ export class FileManagerPanel {
                 this.webviewModal = false;
                 this.webviewDialog = false;
                 this.postConfig();
-                this.post({ type: 'viewState', panes: this.services.context.globalState.get<PaneView[]>(VIEWS_KEY) });
+                this.post({ type: 'viewState', panes: this.services.state.get<PaneView[]>(VIEWS_KEY) });
                 await this.loadIcons();
                 // A (re)loaded webview shows none
                 this.connectingKey = NO_CONNECTING;
@@ -1246,7 +1243,7 @@ export class FileManagerPanel {
                 this.ui = m.state;
                 break;
             case 'viewState':
-                this.saveState(VIEWS_KEY, () => m.panes);
+                this.saveState(VIEWS_KEY, m.panes);
                 break;
             case 'modal':
                 this.webviewModal = m.open;
@@ -1474,8 +1471,26 @@ export class FileManagerPanel {
         return archive && archiveParent ? { uri: archiveParent, focus: u.basename(archive) } : undefined;
     }
 
+    /**
+     * The folder ".." starts from. While a parent folder of the pane is still being read
+     * (".." double-clicked several times in a row, Backspace held), it is that folder: going
+     * up again leads one level further instead of to the same parent once more.
+     */
+    private upFrom(pane: number): vscode.Uri {
+        const pending = this.navTarget[pane];
+        if (pending) {
+            const want = pending.toString();
+            for (let up = this.parentTarget(this.paths[pane]); up; up = this.parentTarget(up.uri)) {
+                if (up.uri.toString() === want) {
+                    return pending;
+                }
+            }
+        }
+        return this.paths[pane];
+    }
+
     private async goUp(pane: number): Promise<void> {
-        const target = this.parentTarget(this.paths[pane]);
+        const target = this.parentTarget(this.upFrom(pane));
         if (target) {
             await this.navigate(pane, target.uri, { focus: target.focus, clearSelection: true });
         }
@@ -1553,14 +1568,28 @@ export class FileManagerPanel {
     }
 
     /**
-     * The local folder under the cursor of the active pane, for Ctrl+Enter, Ctrl+Shift+Enter
-     * and Ctrl+Shift+T. Undefined for files; folders in archives or on servers are refused.
+     * The local folder under the cursor of the active pane, for Ctrl+Enter and
+     * Ctrl+Shift+Enter. Undefined for files; folders in archives or on servers are refused.
      */
     private cursorLocalFolder(action: string): vscode.Uri | undefined {
         const pane = this.active;
         const uri = this.folderAt(pane, this.ui.panes[pane]?.cursor);
         if (uri && uri.scheme !== 'file') {
             void vscode.window.showInformationMessage(`Only local folders can be ${action}.`);
+            return undefined;
+        }
+        return uri;
+    }
+
+    /**
+     * The folder shown in the active pane, for Ctrl+Shift+T and Ctrl+Shift+R: they work in
+     * the open folder, wherever the cursor is. Folders in archives or on servers are refused
+     * with the message `refusal`.
+     */
+    private activeLocalFolder(refusal: string): vscode.Uri | undefined {
+        const uri = this.paths[this.active];
+        if (uri.scheme !== 'file') {
+            void vscode.window.showInformationMessage(refusal);
             return undefined;
         }
         return uri;
@@ -1574,9 +1603,9 @@ export class FileManagerPanel {
         }
     }
 
-    /** Ctrl+Shift+T: open a new terminal in the folder under the cursor. */
+    /** Ctrl+Shift+T: open a new terminal in the folder of the active pane. */
     async openTerminal(): Promise<void> {
-        const uri = this.cursorLocalFolder('opened in a terminal');
+        const uri = this.activeLocalFolder('Only local folders can be opened in a terminal.');
         if (uri) {
             vscode.window.createTerminal({ cwd: uri.fsPath }).show();
         }
@@ -1585,28 +1614,14 @@ export class FileManagerPanel {
     // ---------------------------------------------------------- run in folder
 
     /**
-     * The folder "Run in folder" works in: the folder under the cursor of the active pane,
-     * otherwise (on "..", a file or nothing) the folder of the pane. Local folders only.
-     */
-    private runFolder(): vscode.Uri | undefined {
-        const pane = this.active;
-        const uri = this.folderAt(pane, this.ui.panes[pane]?.cursor) ?? this.paths[pane];
-        if (uri.scheme !== 'file') {
-            void vscode.window.showInformationMessage('Commands can only be run in local folders.');
-            return undefined;
-        }
-        return uri;
-    }
-
-    /**
-     * Ctrl+Shift+R: asks for a command and starts it in the folder under the cursor, in a
+     * Ctrl+Shift+R: asks for a command and starts it in the folder of the active pane, in a
      * window of its own (see launch). The dialog lists the predefined commands, which
      * Alt+1...9, 0 start at once, and suggests the commands of the history while typing.
      * A typed command joins the history once it was started. Windows: "Run as administrator"
      * starts it (typed or predefined) with administrator rights, which Windows asks for.
      */
     async runCommand(): Promise<void> {
-        const folder = this.runFolder();
+        const folder = this.activeLocalFolder('Commands can only be run in local folders.');
         if (!folder) {
             return;
         }
@@ -1667,12 +1682,12 @@ export class FileManagerPanel {
 
     private setRunCommands(commands: RunCommand[]): void {
         this.runCommands = commands;
-        this.saveState(RUN_COMMANDS_KEY, () => this.runCommands);
+        this.saveState(RUN_COMMANDS_KEY, this.runCommands);
     }
 
     private setRunHistory(history: string[]): void {
         this.runHistory = history;
-        this.saveState(RUN_HISTORY_KEY, () => this.runHistory);
+        this.saveState(RUN_HISTORY_KEY, this.runHistory);
     }
 
     /** The command history in the settings, with "Clear". */
@@ -2628,7 +2643,7 @@ export class FileManagerPanel {
                                         kind: 'message',
                                         muted: true,
                                         text:
-                                            'Ctrl+Shift+R runs a command in the folder under the cursor, in a window of its own. ' +
+                                            'Ctrl+Shift+R runs a command in the current folder, in a window of its own. ' +
                                             'The commands below are listed there; Alt+1...9, 0 runs one at once.',
                                     },
                                     {
@@ -2811,7 +2826,7 @@ export class FileManagerPanel {
 
     private setFilters(filters: FileFilter[]): void {
         this.filters = filters;
-        this.saveState(FILTERS_KEY, () => filtersToStored(this.filters));
+        this.saveState(FILTERS_KEY, filtersToStored(this.filters));
     }
 
     /** The filters as listed in the settings and the filter picker: sorted by name. */
@@ -3687,7 +3702,7 @@ export class FileManagerPanel {
 
     private setShortcuts(slots: ShortcutSlots): void {
         this.shortcuts = slots;
-        this.saveState(SHORTCUTS_KEY, () => toStored(this.shortcuts));
+        this.saveState(SHORTCUTS_KEY, toStored(this.shortcuts));
     }
 
     /**
@@ -3954,7 +3969,7 @@ export class FileManagerPanel {
     /** Ctrl+Up, Ctrl+PageUp: go to the containing folder, or show the drive list at a root. */
     up(): Promise<void> {
         const pane = this.active;
-        return this.parentTarget(this.paths[pane]) ? this.goUp(pane) : this.showSources();
+        return this.parentTarget(this.upFrom(pane)) ? this.goUp(pane) : this.showSources();
     }
 
     /** Commands twinPane.viewBrief / viewDetailed (the webview handles Left Ctrl+1 / Left Ctrl+2 itself). */
