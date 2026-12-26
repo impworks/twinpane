@@ -6,7 +6,7 @@ import * as path from 'path';
 import { activateExtension, makeTempDir, writeTree } from '../helpers';
 import { FileManagerPanel } from '../../panel';
 import { SourceProvider } from '../../sources';
-import { closeCurrent, globalState, origInitialPaths, PanelHarness, sleep, until } from './harness';
+import { closeCurrent, origInitialPaths, PanelHarness, savedState, sleep, until } from './harness';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -100,18 +100,15 @@ describe('panel: messages and navigation', () => {
             h = await PanelHarness.open(left(), right());
             await h.select(0, 'zdir');
             await h.send({ type: 'activate', pane: 0, name: 'zdir' });
-            await until(() => globalState(h!).get<string[]>('twinPane.paths')?.[0]?.includes('zdir'), 'saved paths');
-            const saved = globalState(h).get<string[]>('twinPane.paths')!;
+            await until(() => savedState(h!).get<string[]>('twinPane.paths')?.[0]?.includes('zdir'), 'saved paths');
+            const saved = savedState(h).get<string[]>('twinPane.paths')!;
             assert.ok(same(vscode.Uri.parse(saved[0]), vscode.Uri.joinPath(left(), 'zdir')));
             assert.ok(same(vscode.Uri.parse(saved[1]), right()));
         });
 
         it('initialPaths reads the saved folders, or falls back to the home folder', async () => {
             h = await PanelHarness.open(left(), right());
-            const state = globalState(h);
-            // The panel saved its paths on "ready"; a write of the test made while that one is in
-            // flight would be reverted by its echo
-            await FileManagerPanel.saving;
+            const state = savedState(h);
             const saved = state.get<string[]>('twinPane.paths');
             try {
                 await state.update('twinPane.paths', [right().toString(), left().toString()]);
@@ -164,13 +161,12 @@ describe('panel: messages and navigation', () => {
                 { view: 'detailed', sortKey: 'mtime', sortDesc: false },
             ];
             await h.send({ type: 'viewState', panes: views });
-            await until(() => globalState(h!).get('twinPane.views'), 'stored view state');
-            assert.deepStrictEqual(globalState(h).get('twinPane.views'), views);
+            await until(() => savedState(h!).get('twinPane.views'), 'stored view state');
+            assert.deepStrictEqual(savedState(h).get('twinPane.views'), views);
             await h.close();
             h = await PanelHarness.open(left(), right());
             assert.deepStrictEqual(h.posted.find(m => m.type === 'viewState').panes, views);
-            await FileManagerPanel.saving;
-            await globalState(h).update('twinPane.views', undefined);
+            await savedState(h).update('twinPane.views', undefined);
         });
 
         it('"focus" and "modal" update the panel state', async () => {

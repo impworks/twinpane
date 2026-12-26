@@ -5,9 +5,8 @@ import * as assert from 'assert';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { EXTENSION_ID, makeTempDir, writeTree } from '../helpers';
-import { FileManagerPanel } from '../../panel';
 import { archiveUri } from '../../archive/uri';
-import { closeCurrent, Dialog, field, globalState, messages, PanelHarness, sleep, until } from './harness';
+import { closeCurrent, Dialog, field, messages, PanelHarness, savedState, sleep, until } from './harness';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -46,17 +45,16 @@ describe('panel: run in folder', () => {
     });
     afterEach(async () => {
         await h.close();
-        await globalState(h).update(COMMANDS_KEY, undefined);
-        await globalState(h).update(HISTORY_KEY, undefined);
+        await savedState(h).update(COMMANDS_KEY, undefined);
+        await savedState(h).update(HISTORY_KEY, undefined);
         await closeCurrent();
         await tmp.cleanup();
     });
 
-    /** Stored value once it satisfies `ready` (globalState writes are echoed back asynchronously). */
-    const stored = async (key: string, ready: (s: any) => boolean) => {
-        await FileManagerPanel.saving;
+    /** Stored value once it satisfies `ready`. */
+    const stored = (key: string, ready: (s: any) => boolean) => {
         return until(() => {
-            const s = globalState(h).get<any>(key);
+            const s = savedState(h).get<any>(key);
             return s && ready(s) ? s : undefined;
         }, `stored ${key}`);
     };
@@ -249,7 +247,6 @@ describe('panel: run in folder', () => {
         it('survives reopening the panel', async () => {
             await h.select(0, 'sub');
             await type('keep me');
-            await FileManagerPanel.saving;
             await h.close();
             await open();
             const [d] = await h.run(() => h.panel.runCommand(), 'cancel');
@@ -461,8 +458,8 @@ describe('panel: run in folder (live webview)', function () {
     });
     afterEach(async () => {
         await h.close();
-        await globalState(h).update(COMMANDS_KEY, undefined);
-        await globalState(h).update(HISTORY_KEY, undefined);
+        await savedState(h).update(COMMANDS_KEY, undefined);
+        await savedState(h).update(HISTORY_KEY, undefined);
         await closeCurrent();
         await tmp.cleanup();
     });

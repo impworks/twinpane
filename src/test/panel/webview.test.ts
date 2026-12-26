@@ -5,7 +5,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import { makeTempDir, writeTree } from '../helpers';
-import { closeCurrent, globalState, PanelHarness, sleep, until } from './harness';
+import { closeCurrent, PanelHarness, savedState, sleep, until } from './harness';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -32,7 +32,7 @@ describe('panel: webview script (live)', function () {
     });
     afterEach(async () => {
         await h.close();
-        await globalState(h).update('twinPane.views', undefined);
+        await savedState(h).update('twinPane.views', undefined);
         await closeCurrent();
         await tmp.cleanup();
     });
@@ -112,7 +112,7 @@ describe('panel: webview script (live)', function () {
         assert.strictEqual(vs.panes[0].view, 'brief');
         assert.strictEqual(vs.panes[1].view, 'detailed');
         assert.strictEqual(vs.panes[0].sortKey, 'name');
-        await until(() => (globalState(h).get<any[]>('twinPane.views') ?? [])[0]?.view === 'brief', 'stored view');
+        await until(() => (savedState(h).get<any[]>('twinPane.views') ?? [])[0]?.view === 'brief', 'stored view');
         // Setting the same view again sends nothing
         const again = h.inbound.length;
         await vscode.commands.executeCommand('twinPane.viewBrief');

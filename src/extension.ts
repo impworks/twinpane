@@ -14,6 +14,7 @@ import { ServersSourceProvider } from './remote/source';
 import { REMOTE_SCHEME } from './remote/uri';
 import { registerFsExtension } from './fsx';
 import { showError } from './util';
+import { StateStore } from './state';
 
 /** Public API returned from activate(), so other extensions can add sources and archive formats. */
 export interface TwinPaneApi {
@@ -26,9 +27,10 @@ export function activate(context: vscode.ExtensionContext): TwinPaneApi {
     const formats = new ArchiveRegistry();
     const archives = new ArchiveManager(formats);
     const tools = new ExternalTools();
-    const connections = new ConnectionStore(context);
+    const state = new StateStore(context.globalState);
+    const connections = new ConnectionStore(context, state);
     const remote = new RemoteManager(connections);
-    const services: Services = { context, sources, archives, tools, remote };
+    const services: Services = { context, sources, archives, tools, remote, state };
 
     context.subscriptions.push(
         sources.register(new DrivesSourceProvider()),
@@ -45,6 +47,7 @@ export function activate(context: vscode.ExtensionContext): TwinPaneApi {
         ...SevenZipReadOnlyFormat.all(tools).map(f => formats.register(f)),
         tools,
         archives,
+        state,
         ArchiveFileSystemProvider.register(archives),
         connections,
         remote,

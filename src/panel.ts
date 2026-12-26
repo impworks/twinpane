@@ -48,10 +48,9 @@ import {
     formatBytes,
     formatDate,
     parseDate,
-    pendingStateWrites,
-    queueStateWrite,
     showError,
 } from './util';
+import { StateStore } from './state';
 import { attributeProvider, AttrId, ItemProps, PropsChange, TimeId } from './attributes';
 import {
     EditedSlot,
@@ -113,6 +112,8 @@ export interface Services {
     archives: ArchiveManager;
     tools: ExternalTools;
     remote: RemoteManager;
+    /** What is kept between sessions: folders, views, shortcuts, filters, commands. */
+    state: StateStore;
 }
 
 /** Cursor and selection as reported by the webview. */
@@ -580,22 +581,17 @@ const RUN_CONTEXT = 'twinPane.runDialog';
 export class FileManagerPanel {
     static current: FileManagerPanel | undefined;
     static readonly viewType = 'twinPane.view';
-    /** Pending globalState writes, see queueStateWrite(). */
-    static get saving(): Promise<void> {
-        return pendingStateWrites();
-    }
-
     private readonly paths: vscode.Uri[];
     private readonly listings: Map<string, Entry>[] = [new Map(), new Map()];
     private ui: UiState = { active: 0, panes: [{ selected: [] }, { selected: [] }] };
     private sourceItems: SourceItem[] = [];
-    /** Folder shortcuts; kept here because globalState writes are queued (see saveState). */
+    /** Folder shortcuts, as stored (see saveState). */
     private shortcuts: ShortcutSlots;
-    /** Filters for mass operations; kept here because globalState writes are queued (see saveState). */
+    /** Filters for mass operations, as stored (see saveState). */
     private filters: FileFilter[];
     /** The folders of the shortcut menu shown last, see pickShortcut. */
     private shortcutMenu: { slot: number; items: FolderShortcut[] } | undefined;
-    /** Predefined commands of "Run in folder"; kept here because globalState writes are queued (see saveState). */
+    /** Predefined commands of "Run in folder", as stored (see saveState). */
     private runCommands: RunCommand[];
     /** Commands run with "Run in folder", most recent first; kept here like runCommands. */
     private runHistory: string[];
@@ -665,10 +661,10 @@ export class FileManagerPanel {
         this.resourceRoots = roots;
         this.ready = new Promise(resolve => (this.markReady = resolve));
         this.paths = this.initialPaths();
-        this.shortcuts = fromStored(services.context.globalState.get(SHORTCUTS_KEY));
-        this.filters = filtersFromStored(services.context.globalState.get(FILTERS_KEY));
-        this.runCommands = commandsFromStored(services.context.globalState.get(RUN_COMMANDS_KEY));
-        this.runHistory = historyFromStored(services.context.globalState.get(RUN_HISTORY_KEY));
+        this.shortcuts = fromStored(services.state.get(SHORTCUTS_KEY));
+        this.filters = filtersFromStored(services.state.get(FILTERS_KEY));
+        this.runCommands = commandsFromStored(services.state.get(RUN_COMMANDS_KEY));
+        this.runHistory = historyFromStored(services.state.get(RUN_HISTORY_KEY));
         // Asked now, so "Run in folder" opens without a delay
         void isElevated();
         panel.webview.html = this.html();
@@ -726,17 +722,18 @@ export class FileManagerPanel {
     // ------------------------------------------------------------------ state
 
     private initialPaths(): vscode.Uri[] {
-        const saved = this.services.context.globalState.get<string[]>(PATHS_KEY);
+        const saved = this.services.state.get<string[]>(PATHS_KEY);
         const fallback = vscode.workspace.workspaceFolders?.[0]?.uri ?? vscode.Uri.file(os.homedir());
         return [0, 1].map(i => (saved?.[i] ? vscode.Uri.parse(saved[i]) : fallback));
     }
 
     private savePaths(): void {
-        this.saveState(PATHS_KEY, () => this.paths.map(p => p.toString()));
+        this.saveState(PATHS_KEY, this.paths.map(p => p.toString()));
     }
 
-    private saveState(key: string, value: () => unknown): void {
-        void queueStateWrite(this.services.context.globalState, key, value);
+    /** Keeps `value` for the next start; see StateStore for why not in globalState directly. */
+    private saveState(key: string, value: unknown): void {
+        void this.services.state.update(key, value);
     }
 
     private updateFocusContext(): void {
@@ -1232,7 +1229,7 @@ export class FileManagerPanel {
                 this.webviewModal = false;
                 this.webviewDialog = false;
                 this.postConfig();
-                this.post({ type: 'viewState', panes: this.services.context.globalState.get<PaneView[]>(VIEWS_KEY) });
+                this.post({ type: 'viewState', panes: this.services.state.get<PaneView[]>(VIEWS_KEY) });
                 await this.loadIcons();
                 // A (re)loaded webview shows none
                 this.connectingKey = NO_CONNECTING;
@@ -1246,7 +1243,7 @@ export class FileManagerPanel {
                 this.ui = m.state;
                 break;
             case 'viewState':
-                this.saveState(VIEWS_KEY, () => m.panes);
+                this.saveState(VIEWS_KEY, m.panes);
                 break;
             case 'modal':
                 this.webviewModal = m.open;
@@ -1685,12 +1682,12 @@ export class FileManagerPanel {
 
     private setRunCommands(commands: RunCommand[]): void {
         this.runCommands = commands;
-        this.saveState(RUN_COMMANDS_KEY, () => this.runCommands);
+        this.saveState(RUN_COMMANDS_KEY, this.runCommands);
     }
 
     private setRunHistory(history: string[]): void {
         this.runHistory = history;
-        this.saveState(RUN_HISTORY_KEY, () => this.runHistory);
+        this.saveState(RUN_HISTORY_KEY, this.runHistory);
     }
 
     /** The command history in the settings, with "Clear". */
@@ -2829,7 +2826,7 @@ export class FileManagerPanel {
 
     private setFilters(filters: FileFilter[]): void {
         this.filters = filters;
-        this.saveState(FILTERS_KEY, () => filtersToStored(this.filters));
+        this.saveState(FILTERS_KEY, filtersToStored(this.filters));
     }
 
     /** The filters as listed in the settings and the filter picker: sorted by name. */
@@ -3705,7 +3702,7 @@ export class FileManagerPanel {
 
     private setShortcuts(slots: ShortcutSlots): void {
         this.shortcuts = slots;
-        this.saveState(SHORTCUTS_KEY, () => toStored(this.shortcuts));
+        this.saveState(SHORTCUTS_KEY, toStored(this.shortcuts));
     }
 
     /**

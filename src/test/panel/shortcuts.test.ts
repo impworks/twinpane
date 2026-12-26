@@ -5,9 +5,8 @@ import * as assert from 'assert';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { EXTENSION_ID, makeTempDir, writeTree } from '../helpers';
-import { FileManagerPanel } from '../../panel';
 import { archiveUri } from '../../archive/uri';
-import { closeCurrent, Dialog, field, globalState, PanelHarness, sleep, until } from './harness';
+import { closeCurrent, Dialog, field, PanelHarness, savedState, sleep, until } from './harness';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -38,7 +37,7 @@ describe('panel: folder shortcuts', () => {
     });
     afterEach(async () => {
         await h.close();
-        await globalState(h).update(KEY, undefined);
+        await savedState(h).update(KEY, undefined);
         await closeCurrent();
         await tmp.cleanup();
     });
@@ -46,14 +45,10 @@ describe('panel: folder shortcuts', () => {
     /** Paths of a slot, as the panel has them. */
     const paths = (slot: number) => h.panel.folderShortcuts(slot).map(s => s.uri.fsPath);
 
-    /**
-     * Stored value once it satisfies `ready`. VS Code echoes globalState writes (also those of
-     * the previous test) back asynchronously, so the value can lag behind for a moment.
-     */
-    const stored = async (ready: (s: any) => boolean) => {
-        await FileManagerPanel.saving;
+    /** Stored value once it satisfies `ready`. */
+    const stored = (ready: (s: any) => boolean) => {
         return until(() => {
-            const s = globalState(h).get<any>(KEY);
+            const s = savedState(h).get<any>(KEY);
             return s && ready(s) ? s : undefined;
         }, 'stored folder shortcuts');
     };
@@ -116,7 +111,6 @@ describe('panel: folder shortcuts', () => {
 
         it('the shortcuts survive reopening the panel', async () => {
             await addFolder(7, B);
-            await FileManagerPanel.saving;
             await h.close();
             h = await PanelHarness.open(vscode.Uri.file(L), vscode.Uri.file(R));
             assert.deepStrictEqual(paths(7), [B]);
@@ -331,7 +325,7 @@ describe('panel: folder shortcuts menu (live webview)', function () {
     });
     afterEach(async () => {
         await h.close();
-        await globalState(h).update(KEY, undefined);
+        await savedState(h).update(KEY, undefined);
         await closeCurrent();
         await tmp.cleanup();
     });

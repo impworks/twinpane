@@ -9,6 +9,7 @@
 import * as assert from 'assert';
 import * as vscode from 'vscode';
 import { FileManagerPanel } from '../../panel';
+import { StateStore } from '../../state';
 import { activateExtension } from '../helpers';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -315,8 +316,6 @@ export class PanelHarness {
 
     async close(): Promise<void> {
         await closeCurrent();
-        // Later writes of the tests must not race with the panel's (see FileManagerPanel.saveState)
-        await FileManagerPanel.saving;
         this.restore.reverse().forEach(r => r());
         this.restore.length = 0;
         rec.live = false;
@@ -333,7 +332,11 @@ export async function closeCurrent(): Promise<void> {
     }
 }
 
-/** Global state of the extension (paths, views), through the open panel. */
-export function globalState(h: PanelHarness): vscode.Memento {
-    return h.services.context.globalState;
+/**
+ * What the extension keeps between sessions (paths, views, ...). Tests read and write it
+ * through the store of the extension like the panel does: what was written last is read at
+ * once, however long VS Code takes to store it (see StateStore).
+ */
+export function savedState(h: PanelHarness): StateStore {
+    return h.services.state;
 }

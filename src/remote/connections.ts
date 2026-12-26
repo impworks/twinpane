@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
-import { queueStateWrite } from '../util';
+import { StateStore } from '../state';
 import { setRemoteNames } from './uri';
 
 /** Kinds of servers. */
@@ -71,8 +71,7 @@ const NAME_FORBIDDEN = /[:/\\]/;
 /**
  * Connections are stored in globalState (this computer, not synced); passwords and
  * passphrases in the secret storage, which uses the keychain of the operating system.
- * The list in memory is the current one: VS Code echoes globalState writes back with some
- * delay, so reading it right after a change could return an older state.
+ * The list is read and written through the StateStore of the extension, see there.
  */
 export class ConnectionStore {
     private readonly changeEmitter = new vscode.EventEmitter<string>();
@@ -80,8 +79,11 @@ export class ConnectionStore {
     readonly onDidChange = this.changeEmitter.event;
     private conns: Connection[];
 
-    constructor(private readonly context: vscode.ExtensionContext) {
-        const stored = context.globalState.get<Connection[]>(STATE_KEY) ?? [];
+    constructor(
+        private readonly context: vscode.ExtensionContext,
+        private readonly state: StateStore,
+    ) {
+        const stored = state.get<Connection[]>(STATE_KEY) ?? [];
         this.conns = Array.isArray(stored) ? stored.filter(c => c && typeof c.id === 'string' && typeof c.name === 'string') : [];
         this.publishNames();
     }
@@ -101,7 +103,7 @@ export class ConnectionStore {
     private async write(conns: Connection[]): Promise<void> {
         this.conns = conns;
         this.publishNames();
-        await queueStateWrite(this.context.globalState, STATE_KEY, () => this.conns);
+        await this.state.update(STATE_KEY, this.conns);
     }
 
     get(id: string): Connection | undefined {
