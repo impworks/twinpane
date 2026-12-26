@@ -91,8 +91,13 @@ export function keyHelp(platform: NodeJS.Platform = process.platform): KeyHelpGr
                 { keys: ['Shift+Enter'], action: `Open it in ${fileManager}` },
                 { keys: [`${cmd}+Enter`], action: 'Open it in VS Code' },
                 { keys: [`${cmd}+Shift+Enter`], action: 'Open it in a new VS Code window' },
+            ],
+        },
+        {
+            label: 'Current folder',
+            rows: [
                 { keys: [`${cmd}+Shift+T`], action: 'Open a terminal in it' },
-                { keys: [`${cmd}+Shift+R`], action: 'Run a command in it (on a file: in the current folder)' },
+                { keys: [`${cmd}+Shift+R`], action: 'Run a command in it' },
             ],
         },
         {

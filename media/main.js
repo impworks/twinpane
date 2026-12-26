@@ -753,12 +753,18 @@
 
     // ----------------------------------------------------------------- mouse
 
+    /** The item hit by the first click of a possible double click: pane, folder and name. */
+    let firstClick = '';
+
     for (const p of panes) {
         p.list.addEventListener('mousedown', e => {
             if (e.button !== 0) return;
             if (active !== p.index) setActive(p.index);
             const row = /** @type {HTMLElement | null} */ (/** @type {HTMLElement} */ (e.target).closest('.row'));
-            if (!row) return;
+            if (!row) {
+                firstClick = '';
+                return;
+            }
             const i = Number(row.dataset.index);
             const ctrl = e.ctrlKey || e.metaKey;
             if (e.shiftKey) {
@@ -772,8 +778,18 @@
             render(p);
             postState();
             // Rows are re-created on every render, so the browser's dblclick event never fires
-            // on them; the click count of mousedown is reliable.
-            if (e.detail === 2 && !e.shiftKey && !ctrl) activate(p);
+            // on them; the click count of mousedown is reliable. It keeps growing while the
+            // clicks go on (four fast clicks on ".." count 1, 2, 3, 4), so every second click
+            // is a double click: two levels up. Both clicks have to hit the same item, as the
+            // folder opened by the double click before may have replaced the list in between.
+            const entry = p.entries[i];
+            const hit = entry && !e.shiftKey && !ctrl ? JSON.stringify([p.index, p.path, entry.name]) : '';
+            if (e.detail % 2 === 1) {
+                firstClick = hit;
+            } else {
+                if (hit && hit === firstClick) activate(p);
+                firstClick = '';
+            }
         });
         p.list.addEventListener('scroll', () => render(p));
         p.header.addEventListener('click', () => {

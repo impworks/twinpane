@@ -272,7 +272,7 @@ describe('panel: messages and navigation', () => {
         });
     });
 
-    describe('open folder in VS Code / terminal (Ctrl+Enter, Ctrl+Shift+Enter, Ctrl+Shift+T)', () => {
+    describe('open folder in VS Code / terminal in the folder (Ctrl+Enter, Ctrl+Shift+Enter, Ctrl+Shift+T)', () => {
         let folders: { uri: vscode.Uri; options: any }[];
         let terminals: string[];
 
@@ -311,25 +311,26 @@ describe('panel: messages and navigation', () => {
             assert.strictEqual(folders[0].options.forceNewWindow, true);
         });
 
-        it('opens a terminal in the folder under the cursor, or the current one for ".."', async () => {
-            await h!.select(0, 'zdir');
+        it('opens a terminal in the folder of the active pane, wherever the cursor is', async () => {
+            for (const cursor of ['zdir', 'b.txt', '..', 'nope', undefined]) {
+                await h!.select(0, cursor);
+                await h!.panel.openTerminal();
+            }
+            await h!.select(1, 'r.txt');
             await h!.panel.openTerminal();
-            await h!.select(1, '..');
-            await h!.panel.openTerminal();
+            const l = left().fsPath.toLowerCase();
             assert.deepStrictEqual(
                 terminals.map(t => t.toLowerCase()),
-                [path.join(left().fsPath, 'zdir').toLowerCase(), right().fsPath.toLowerCase()],
+                [l, l, l, l, l, right().fsPath.toLowerCase()],
             );
         });
 
-        it('does nothing for files and unknown names', async () => {
+        it('opening in VS Code does nothing for files and unknown names', async () => {
             await h!.select(0, 'b.txt');
             await h!.panel.openFolderInVsCode(false);
-            await h!.panel.openTerminal();
             await h!.select(0, 'nope');
             await h!.panel.openFolderInVsCode(true);
             assert.deepStrictEqual(folders, []);
-            assert.deepStrictEqual(terminals, []);
             assert.deepStrictEqual(h!.messages, []);
         });
     });
@@ -340,6 +341,30 @@ describe('panel: messages and navigation', () => {
             await h.send({ type: 'up', pane: 1 });
             assert.ok(same(h.path(1), tmp.uri));
             assert.strictEqual(h.listing(1).focus, 'right');
+        });
+
+        it('going up again before the parent folder is shown leads one level further', async () => {
+            await writeTree(tmp.dir, { 'left/zdir/deep/x.txt': 'x' });
+            const deep = vscode.Uri.joinPath(left(), 'zdir', 'deep');
+            h = await PanelHarness.open(deep, right());
+            const mark = h.mark();
+            // ".." double-clicked twice in a row, then Backspace: none waits for the one before
+            await Promise.all([
+                h.send({ type: 'activate', pane: 0, name: '..' }),
+                h.send({ type: 'activate', pane: 0, name: '..' }),
+                h.send({ type: 'up', pane: 0 }),
+            ]);
+            assert.ok(same(h.path(0), tmp.uri));
+            // Only the last folder is shown, with the cursor on the folder it was reached from
+            const listings = h.since(mark, 'listing');
+            assert.strictEqual(listings.length, 1);
+            assert.strictEqual(listings[0].focus, 'left');
+        });
+
+        it('a folder being opened that is not a parent does not change where ".." leads', async () => {
+            h = await PanelHarness.open(left(), right());
+            await Promise.all([h.send({ type: 'activate', pane: 0, name: 'zdir' }), h.send({ type: 'up', pane: 0 })]);
+            assert.ok(same(h.path(0), tmp.uri));
         });
 
         it('"up" at a drive root does nothing', async () => {

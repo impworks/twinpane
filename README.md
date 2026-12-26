@@ -45,8 +45,8 @@ Planned in upcoming releases:
 | Enter, double-click | Enter folder / open file with system default app |
 | Shift+Enter | Open folder in the system's file manager (File Explorer); on `..` the current folder |
 | Ctrl+Enter / Ctrl+Shift+Enter | Open folder in VS Code, in this / a new window; on `..` the current folder (local folders only) |
-| Ctrl+Shift+T | Open a new terminal in the folder under the cursor; on `..` the current folder (local folders only) |
-| Ctrl+Shift+R | Run a command in the folder under the cursor, in a window of its own; on `..` or a file the current folder (local folders only) |
+| Ctrl+Shift+T | Open a new terminal in the current folder (local folders only) |
+| Ctrl+Shift+R | Run a command in the current folder, in a window of its own (local folders only) |
 | Backspace | Go up |
 | Ctrl+Up, Ctrl+PageUp | Go up (out of an archive at its root); at the root of a drive, choose a source |
 | Ctrl+PageDown | Enter folder or archive |
@@ -103,9 +103,9 @@ only work with the left Ctrl key.
 
 ## Running commands
 
-Ctrl+Shift+R asks for a command and runs it in the folder under the cursor (on `..` or a file:
-the current folder), in a window of its own. For example, `wt -- claude` opens Windows Terminal
-with Claude Code in that folder. Enter runs the command, Esc closes the dialog. The folder is
+Ctrl+Shift+R asks for a command and runs it in the current folder (the one shown in the active
+pane, wherever the cursor is), in a window of its own. For example, `wt -- claude` opens Windows
+Terminal with Claude Code in that folder. Enter runs the command, Esc closes the dialog. The folder is
 shown at the top; only local folders can be used.
 
 - **Predefined commands**: up to ten, listed at the top of the dialog. Alt+1...9, 0 (or a click)

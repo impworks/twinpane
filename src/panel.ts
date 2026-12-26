@@ -1474,8 +1474,26 @@ export class FileManagerPanel {
         return archive && archiveParent ? { uri: archiveParent, focus: u.basename(archive) } : undefined;
     }
 
+    /**
+     * The folder ".." starts from. While a parent folder of the pane is still being read
+     * (".." double-clicked several times in a row, Backspace held), it is that folder: going
+     * up again leads one level further instead of to the same parent once more.
+     */
+    private upFrom(pane: number): vscode.Uri {
+        const pending = this.navTarget[pane];
+        if (pending) {
+            const want = pending.toString();
+            for (let up = this.parentTarget(this.paths[pane]); up; up = this.parentTarget(up.uri)) {
+                if (up.uri.toString() === want) {
+                    return pending;
+                }
+            }
+        }
+        return this.paths[pane];
+    }
+
     private async goUp(pane: number): Promise<void> {
-        const target = this.parentTarget(this.paths[pane]);
+        const target = this.parentTarget(this.upFrom(pane));
         if (target) {
             await this.navigate(pane, target.uri, { focus: target.focus, clearSelection: true });
         }
@@ -1553,14 +1571,28 @@ export class FileManagerPanel {
     }
 
     /**
-     * The local folder under the cursor of the active pane, for Ctrl+Enter, Ctrl+Shift+Enter
-     * and Ctrl+Shift+T. Undefined for files; folders in archives or on servers are refused.
+     * The local folder under the cursor of the active pane, for Ctrl+Enter and
+     * Ctrl+Shift+Enter. Undefined for files; folders in archives or on servers are refused.
      */
     private cursorLocalFolder(action: string): vscode.Uri | undefined {
         const pane = this.active;
         const uri = this.folderAt(pane, this.ui.panes[pane]?.cursor);
         if (uri && uri.scheme !== 'file') {
             void vscode.window.showInformationMessage(`Only local folders can be ${action}.`);
+            return undefined;
+        }
+        return uri;
+    }
+
+    /**
+     * The folder shown in the active pane, for Ctrl+Shift+T and Ctrl+Shift+R: they work in
+     * the open folder, wherever the cursor is. Folders in archives or on servers are refused
+     * with the message `refusal`.
+     */
+    private activeLocalFolder(refusal: string): vscode.Uri | undefined {
+        const uri = this.paths[this.active];
+        if (uri.scheme !== 'file') {
+            void vscode.window.showInformationMessage(refusal);
             return undefined;
         }
         return uri;
@@ -1574,9 +1606,9 @@ export class FileManagerPanel {
         }
     }
 
-    /** Ctrl+Shift+T: open a new terminal in the folder under the cursor. */
+    /** Ctrl+Shift+T: open a new terminal in the folder of the active pane. */
     async openTerminal(): Promise<void> {
-        const uri = this.cursorLocalFolder('opened in a terminal');
+        const uri = this.activeLocalFolder('Only local folders can be opened in a terminal.');
         if (uri) {
             vscode.window.createTerminal({ cwd: uri.fsPath }).show();
         }
@@ -1585,28 +1617,14 @@ export class FileManagerPanel {
     // ---------------------------------------------------------- run in folder
 
     /**
-     * The folder "Run in folder" works in: the folder under the cursor of the active pane,
-     * otherwise (on "..", a file or nothing) the folder of the pane. Local folders only.
-     */
-    private runFolder(): vscode.Uri | undefined {
-        const pane = this.active;
-        const uri = this.folderAt(pane, this.ui.panes[pane]?.cursor) ?? this.paths[pane];
-        if (uri.scheme !== 'file') {
-            void vscode.window.showInformationMessage('Commands can only be run in local folders.');
-            return undefined;
-        }
-        return uri;
-    }
-
-    /**
-     * Ctrl+Shift+R: asks for a command and starts it in the folder under the cursor, in a
+     * Ctrl+Shift+R: asks for a command and starts it in the folder of the active pane, in a
      * window of its own (see launch). The dialog lists the predefined commands, which
      * Alt+1...9, 0 start at once, and suggests the commands of the history while typing.
      * A typed command joins the history once it was started. Windows: "Run as administrator"
      * starts it (typed or predefined) with administrator rights, which Windows asks for.
      */
     async runCommand(): Promise<void> {
-        const folder = this.runFolder();
+        const folder = this.activeLocalFolder('Commands can only be run in local folders.');
         if (!folder) {
             return;
         }
@@ -2628,7 +2646,7 @@ export class FileManagerPanel {
                                         kind: 'message',
                                         muted: true,
                                         text:
-                                            'Ctrl+Shift+R runs a command in the folder under the cursor, in a window of its own. ' +
+                                            'Ctrl+Shift+R runs a command in the current folder, in a window of its own. ' +
                                             'The commands below are listed there; Alt+1...9, 0 runs one at once.',
                                     },
                                     {
@@ -3954,7 +3972,7 @@ export class FileManagerPanel {
     /** Ctrl+Up, Ctrl+PageUp: go to the containing folder, or show the drive list at a root. */
     up(): Promise<void> {
         const pane = this.active;
-        return this.parentTarget(this.paths[pane]) ? this.goUp(pane) : this.showSources();
+        return this.parentTarget(this.upFrom(pane)) ? this.goUp(pane) : this.showSources();
     }
 
     /** Commands twinPane.viewBrief / viewDetailed (the webview handles Left Ctrl+1 / Left Ctrl+2 itself). */
